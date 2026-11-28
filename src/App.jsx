@@ -4637,31 +4637,33 @@ function toLocalInputValue(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-// One printable recital ticket per family reservation. The show TIME is
+// Printable recital tickets: ONE PER GUEST, each "Admit 1" and numbered
+// "Ticket 2 of 6", so a family arriving at different times can split them
+// up. The show TIME is
 // the biggest thing on it on purpose: ushers are mainly checking that a
 // family is at the right performance. Nothing relies on background
 // colors, because browsers leave those out when printing by default.
 // Every value is escaped: names come from public forms.
 const RECITAL_TICKET_CSS = `
   body{font-family:Georgia,'Times New Roman',serif;margin:24px;color:#1c2250}
-  .ticket{display:flex;border:3px solid #1c2250;border-radius:14px;margin:0 0 22px;page-break-inside:avoid;break-inside:avoid;max-width:760px}
-  .t-main{flex:1;padding:18px 22px;min-width:0}
+  .ticket{display:flex;border:3px solid #1c2250;border-radius:14px;margin:0 0 14px;page-break-inside:avoid;break-inside:avoid;max-width:760px}
+  .t-main{flex:1;padding:12px 20px;min-width:0}
   .t-brand{font-size:12px;letter-spacing:.14em;text-transform:uppercase;font-weight:700}
   .t-show{font-size:19px;font-weight:700;margin:6px 0 2px;overflow-wrap:anywhere}
-  .t-time{font-size:64px;font-weight:700;line-height:1.02;margin:4px 0 2px}
+  .t-time{font-size:46px;font-weight:700;line-height:1.02;margin:2px 0}
   .t-date{font-size:19px}
-  .t-fam{font-size:14px;margin-top:10px;color:#333;overflow-wrap:anywhere}
-  .t-stub{width:150px;border-left:3px dashed #1c2250;padding:18px 12px;text-align:center;display:flex;flex-direction:column;justify-content:center}
+  .t-fam{font-size:14px;margin-top:8px;color:#333;overflow-wrap:anywhere}
+  .t-stub{width:150px;border-left:3px dashed #1c2250;padding:12px 10px;text-align:center;display:flex;flex-direction:column;justify-content:center}
   .t-admit{font-size:12px;letter-spacing:.14em;text-transform:uppercase;font-weight:700}
-  .t-count{font-size:68px;font-weight:700;line-height:1}
+  .t-count{font-size:52px;font-weight:700;line-height:1}
   .t-seats{font-size:13px}
   .t-note{font-size:11px;color:#555;margin-top:10px}
   @media print { body{margin:10mm} }
 `
 function recitalTicketHtml({ showName, showDate, showTime, parentName, studentName, count }) {
   const date = showDate ? new Date(showDate + 'T00:00').toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) : ''
-  const n = Number(count) || 0
-  return `<div class="ticket">
+  const n = Math.min(50, Number(count) || 0)
+  return Array.from({ length: n }, (_, i) => `<div class="ticket">
     <div class="t-main">
       <div class="t-brand">Shine Dance Studio · Recital Ticket</div>
       <div class="t-show">${esc(showName || 'Recital')}</div>
@@ -4671,11 +4673,11 @@ function recitalTicketHtml({ showName, showDate, showTime, parentName, studentNa
     </div>
     <div class="t-stub">
       <div class="t-admit">Admit</div>
-      <div class="t-count">${n}</div>
-      <div class="t-seats">${n === 1 ? 'guest' : 'guests'}</div>
+      <div class="t-count">1</div>
+      <div class="t-seats">Ticket ${i + 1} of ${n}</div>
       <div class="t-note">Good for this show only</div>
     </div>
-  </div>`
+  </div>`).join('')
 }
 
 // Default wording for the recital emails. Shown in the editor until Corrie
@@ -4688,6 +4690,24 @@ const RECITAL_EMAIL_DEFAULTS = {
   waitlist_note: 'Please note: {waitlist_count} more ticket(s) you asked for are on the waitlist because the show filled up. We will reach out if seats open.',
   reminder_subject: 'Reminder: {show_name} is coming up',
   reminder_body: "Hi Shine families,\n\nThis is a friendly reminder that you have tickets reserved for {show_name} on {show_date} at {show_time}.\n\nWe can't wait to see you there!\n\nShine Dance Studio",
+}
+// The wording the public tickets page uses when a box is left blank. The
+// boxes start filled with it so Corrie edits real text (grey placeholder
+// text cannot be clicked into or changed). Saving text that still matches
+// one of these stores "blank", so the page keeps its automatic wording,
+// which can change by itself (for example "coming soon" to "open").
+const RECITAL_PAGE_DEFAULTS = {
+  page_title: ['Reserve your recital tickets'],
+  page_intro: [
+    "Reservations are open to performing families. You will need the access code for your dancer's show. Each show has its own code.",
+    'Reservations are currently open to performing families only. Everyone else can reserve once tickets are released.',
+  ],
+  ticket_note: [
+    'Each ticket admits one guest. If your group is arriving at different times, give each person their own ticket (they are also in your confirmation email). Good for this performance only.',
+    'Please bring this ticket to the show, printed or on your phone. It is good for this performance only.',
+  ],
+  closed_message: ["Recital ticket reservations aren't open yet. Check back soon, or email Corrie at shineGHFC@gmail.com with any questions."],
+  home_banner_text: ['Recital tickets are open! Reserve your seats.', 'Recital tickets are coming soon.'],
 }
 // Fills the show placeholders in an email. A reminder goes to a whole
 // show's families in one message, so only show-level placeholders exist
@@ -4717,13 +4737,94 @@ function RecitalEmailsScreen() {
     <>
       <div className="page-head"><div><h1>Recital emails</h1><p>The confirmation, waitlist and reminder emails families get, and the automatic reminder.</p></div></div>
       <RecitalSettingsTab part="emails" />
+      <RecitalShowEmails />
     </>
   )
 }
 
+// Recital Emails > each show's own emails (migration 48). A show with its
+// own wording sends that confirmation to families who pick it, and that
+// reminder to its families. A show without uses the general wording above.
+function RecitalShowEmails() {
+  const [shows, setShows] = useState(null)
+  const [general, setGeneral] = useState(null)
+  const [missing, setMissing] = useState(false)
+  const [notes, setNotes] = useState({})
+  const [busy, setBusy] = useState('')
+  const load = useCallback(async () => {
+    const [sh, st] = await Promise.all([
+      supabase.from('recital_shows').select('id, name, show_date, show_time, active, sort_order, confirm_subject, confirm_body, reminder_subject, reminder_body').order('sort_order').order('show_date'),
+      supabase.from('recital_settings').select('confirm_subject, confirm_body, reminder_subject, reminder_body').eq('id', 1).maybeSingle(),
+    ])
+    if (sh.error) { console.error('RecitalShowEmails: could not read shows (has migration 48 been run?) —', sh.error); setMissing(true); setShows([]); return }
+    const g = { ...RECITAL_EMAIL_DEFAULTS }
+    for (const k of ['confirm_subject', 'confirm_body', 'reminder_subject', 'reminder_body']) if (st.data?.[k]) g[k] = st.data[k]
+    setGeneral(g)
+    setShows((sh.data || []).map((x) => ({ ...x, _own: !!(x.confirm_subject || x.confirm_body || x.reminder_subject || x.reminder_body) })))
+  }, [])
+  useEffect(() => { load() }, [load])
+  const change = (id, patch) => setShows((list) => list.map((x) => (x.id === id ? { ...x, ...patch } : x)))
+  function toggleOwn(x, on) {
+    // Ticking starts each box from the general wording, so there is real
+    // text to edit; boxes already filled in are left alone.
+    const patch = { _own: on }
+    if (on) for (const k of ['confirm_subject', 'confirm_body', 'reminder_subject', 'reminder_body']) if (!x[k]) patch[k] = general[k]
+    change(x.id, patch)
+  }
+  async function save(x) {
+    setBusy(x.id); setNotes((n) => ({ ...n, [x.id]: '' }))
+    const t = (v) => (x._own && String(v || '').trim() ? String(v).trim() : null)
+    const { error } = await supabase.from('recital_shows').update({
+      confirm_subject: t(x.confirm_subject), confirm_body: t(x.confirm_body),
+      reminder_subject: t(x.reminder_subject), reminder_body: t(x.reminder_body),
+    }).eq('id', x.id)
+    setBusy('')
+    if (error) { console.error('RecitalShowEmails: save failed —', error); setNotes((n) => ({ ...n, [x.id]: `Could not save: ${error.message}` })); return }
+    if (!x._own) change(x.id, { confirm_subject: null, confirm_body: null, reminder_subject: null, reminder_body: null })
+    setNotes((n) => ({ ...n, [x.id]: 'Saved ✓' }))
+  }
+  if (!shows) return <div className="loading">Loading…</div>
+  return (
+    <div className="card card-pad" style={{ margin: '18px 0' }}>
+      <h3 style={{ marginTop: 0 }}>Emails for each show</h3>
+      <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '0 0 14px' }}>Every show already fills in its own name, date and time in the emails above. Tick a show here to give it completely different confirmation and reminder wording. Families get the wording for the show they picked. A show left unticked uses the general emails above.</p>
+      {missing ? (
+        <p style={{ background: '#fff8e6', border: '1px solid #f0dca8', padding: '10px 12px', borderRadius: 8, fontSize: 13.5, margin: 0 }}>Separate emails for each show need migration 48 in the database. Until then every show uses the general emails above.</p>
+      ) : shows.length === 0 ? (
+        <p style={{ fontSize: 13.5, margin: 0 }}>No shows yet. Add them under Recital → Tickets & Shows → Shows.</p>
+      ) : shows.map((x) => (
+        <div key={x.id} style={{ border: '1px solid var(--line)', borderRadius: 10, padding: '12px 14px', marginBottom: 12, opacity: x.active ? 1 : 0.65 }}>
+          <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer' }}>
+            <input type="checkbox" checked={x._own} onChange={(e) => toggleOwn(x, e.target.checked)} style={{ marginTop: 4, width: 'auto', flex: '0 0 auto' }} />
+            <span style={{ flex: 1 }}><strong>{x.name}</strong>{x.show_date ? ` · ${new Date(x.show_date + 'T00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}` : ''}{x.show_time ? ` · ${x.show_time}` : ''}{!x.active ? ' (inactive)' : ''}<br /><span style={{ fontSize: 13, color: 'var(--ink-soft)' }}>{x._own ? 'Uses its own emails, below.' : 'Uses the general emails above.'}</span></span>
+          </label>
+          {x._own && (
+            <div style={{ marginTop: 10 }}>
+              <Field label="Confirmation email: subject" value={x.confirm_subject || ''} onChange={(e) => change(x.id, { confirm_subject: e.target.value })} />
+              <Field label="Confirmation email: message" textarea rows={6} value={x.confirm_body || ''} onChange={(e) => change(x.id, { confirm_body: e.target.value })} />
+              <Field label="Reminder email: subject" value={x.reminder_subject || ''} onChange={(e) => change(x.id, { reminder_subject: e.target.value })} />
+              <Field label="Reminder email: message" textarea rows={6} value={x.reminder_body || ''} onChange={(e) => change(x.id, { reminder_body: e.target.value })} />
+              <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '0 0 10px' }}>The same {'{show_name}'}, {'{show_date}'}, {'{show_time}'}, {'{parent_name}'} and {'{ticket_count}'} work here. A box left empty uses the general wording for that part.</p>
+            </div>
+          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+            <button className="btn small" onClick={() => save(x)} disabled={busy === x.id}>{busy === x.id ? 'Saving…' : 'Save this show'}</button>
+            {notes[x.id] && <span style={{ fontSize: 13.5, color: notes[x.id].startsWith('Could not') ? '#b23838' : 'var(--ok, #2f7d5b)' }}>{notes[x.id]}</span>}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 // part: 'seats' (Tickets & Shows → Seats & Release), 'page' or 'emails'.
+// What counts as an unsaved change on these screens. The coming soon
+// photo saves by itself, so it is left out.
+const settingsSnapshot = (x) => JSON.stringify({ ...x, coming_soon_photo_url: undefined, _activeShows: undefined })
 function RecitalSettingsTab({ part = 'seats' }) {
   const [settings, setSettings] = useState(null)
+  const [savedSnap, setSavedSnap] = useState('')
+  const dirty = !!settings && settingsSnapshot(settings) !== savedSnap
   const [saving, setSaving] = useState(false)
   const [savedNote, setSavedNote] = useState('')
   const [releasing, setReleasing] = useState(false)
@@ -4764,7 +4865,19 @@ function RecitalSettingsTab({ part = 'seats' }) {
     if (!withDefaults.page_mode) withDefaults.page_mode = withDefaults.page_enabled ? 'open' : 'hidden'
     if (withDefaults.coming_soon_show_dates == null) withDefaults.coming_soon_show_dates = true
     for (const k of Object.keys(RECITAL_EMAIL_DEFAULTS)) if (!withDefaults[k]) withDefaults[k] = RECITAL_EMAIL_DEFAULTS[k]
-    setSettings(withDefaults)
+    if (withDefaults._hasWording) {
+      // Same choice the public page makes: the access code line when any
+      // active show has a code, the performers-only line otherwise.
+      const { data: act } = await supabase.from('recital_shows').select('name, show_date, show_time, requires_code').eq('active', true).order('sort_order').order('show_date')
+      withDefaults._activeShows = act || []
+      const intro = (act || []).some((r) => r.requires_code) ? 0 : 1
+      if (!withDefaults.page_title) withDefaults.page_title = RECITAL_PAGE_DEFAULTS.page_title[0]
+      if (!withDefaults.page_intro) withDefaults.page_intro = RECITAL_PAGE_DEFAULTS.page_intro[intro]
+      if (!withDefaults.ticket_note) withDefaults.ticket_note = RECITAL_PAGE_DEFAULTS.ticket_note[0]
+      if (!withDefaults.closed_message) withDefaults.closed_message = RECITAL_PAGE_DEFAULTS.closed_message[0]
+      if (!withDefaults.home_banner_text) withDefaults.home_banner_text = RECITAL_PAGE_DEFAULTS.home_banner_text[withDefaults.page_mode === 'open' ? 0 : 1]
+    }
+    setSettings(withDefaults); setSavedSnap(settingsSnapshot(withDefaults))
   }, [])
   useEffect(() => { load() }, [load])
 
@@ -4780,6 +4893,8 @@ function RecitalSettingsTab({ part = 'seats' }) {
     }
     setSaving(true)
     const text = (v) => (String(v || '').trim() ? String(v).trim() : null)
+    // Wording still matching the automatic text saves as blank.
+    const pageText = (k) => { const v = text(settings[k]); return v && !RECITAL_PAGE_DEFAULTS[k].includes(v) ? v : null }
     const { error } = await supabase.from('recital_settings').update({
       // page_enabled is the older on/off switch. Kept in step with the
       // page status so a site still running older code behaves sensibly.
@@ -4812,16 +4927,17 @@ function RecitalSettingsTab({ part = 'seats' }) {
       // toISOString() then converts that to the correct UTC instant.
       reservation_deadline: settings.reservation_deadline ? new Date(settings.reservation_deadline).toISOString() : null,
       ...(settings._hasWording ? {
-        page_title: text(settings.page_title),
-        page_intro: text(settings.page_intro),
-        ticket_note: text(settings.ticket_note),
-        closed_message: text(settings.closed_message),
+        page_title: pageText('page_title'),
+        page_intro: pageText('page_intro'),
+        ticket_note: pageText('ticket_note'),
+        closed_message: pageText('closed_message'),
         home_banner_enabled: !!settings.home_banner_enabled,
-        home_banner_text: text(settings.home_banner_text),
+        home_banner_text: pageText('home_banner_text'),
       } : {}),
     }).eq('id', 1)
     setSaving(false)
     if (error) { console.error('RecitalSettings: save failed —', error); setSavedNote(`Could not save: ${error.message}`); return }
+    setSavedSnap(settingsSnapshot(settings))
     setSavedNote('Saved ✓'); setTimeout(() => setSavedNote((n) => n === 'Saved ✓' ? '' : n), 2500)
   }
   async function releaseNow() {
@@ -4842,9 +4958,13 @@ function RecitalSettingsTab({ part = 'seats' }) {
   if (!settings) return <div className="loading">Loading…</div>
   const deadlinePassed = settings.reservation_deadline && new Date(settings.reservation_deadline) <= new Date()
 
+  // While there are unsaved changes, the Save row sticks to the bottom of
+  // the screen with a note, so typed wording is never lost by leaving the
+  // screen without pressing Save.
   const saveRow = (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', ...(dirty ? { position: 'sticky', bottom: 0, zIndex: 5, background: '#fff8e6', border: '1px solid #f0dca8', borderRadius: 10, padding: '10px 14px', boxShadow: '0 -4px 14px rgba(0,0,0,.06)' } : {}) }}>
       <button className="btn" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+      {dirty && !saving && <span style={{ fontSize: 14, fontWeight: 600, color: '#8a5a00' }}>You have changes that are not saved yet. Press Save.</span>}
       {savedNote && <span style={{ fontSize: 14, color: savedNote.startsWith('Could not') ? '#b23838' : 'var(--ok, #2f7d5b)' }}>{savedNote}</span>}
     </div>
   )
@@ -4909,19 +5029,20 @@ function RecitalSettingsTab({ part = 'seats' }) {
             <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '6px 0 0' }}>The photo saves as soon as you choose it. It is public once the page is in coming soon mode.</p>
           </div>
         </div>
+        {settings._activeShows && <p style={{ fontSize: 13, margin: '0 0 8px' }}><strong>Shows families see right now:</strong> {settings._activeShows.length ? settings._activeShows.map((x) => `${x.name}${x.show_date ? ` (${new Date(x.show_date + 'T00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}${x.show_time ? `, ${x.show_time}` : ''})` : ''}`).join('  ·  ') : 'none (no active shows)'}</p>}
         <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '4px 0 0' }}>Show names, dates, times, seats and access codes are under <strong>Recital → Tickets & Shows → Shows</strong>. Add one for each performance, and edit or replace them each year.</p>
       </div>}
 
       {part === 'page' && <div className="card card-pad" style={{ marginBottom: 18 }}>
         <h3 style={{ marginTop: 0 }}>Wording on the tickets page</h3>
-        <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '0 0 12px' }}>Leave any box blank to use the standard wording, shown in grey inside the box.</p>
+        <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '0 0 12px' }}>Each box starts with the standard wording. Change it however you like, then press Save at the bottom. Empty a box to go back to the standard wording.</p>
         <Field label="Notes shown above the form (optional)" textarea rows={4} value={settings.page_notes || ''} onChange={(e) => setSettings({ ...settings, page_notes: e.target.value })} placeholder="e.g. Children on a lap don't need a ticket. Doors open 30 minutes before each show." />
         {settings._hasWording ? (
           <>
-            <Field label="Page heading while reservations are open" value={settings.page_title || ''} onChange={(e) => setSettings({ ...settings, page_title: e.target.value })} placeholder="Reserve your recital tickets" />
-            <Field label="Who can reserve (the highlighted line above the form, before tickets are released to everyone)" textarea rows={2} value={settings.page_intro || ''} onChange={(e) => setSettings({ ...settings, page_intro: e.target.value })} placeholder="Reservations are open to performing families. You will need the access code for your dancer's show. Each show has its own code." />
-            <Field label="Under the ticket, after a family reserves" textarea rows={2} value={settings.ticket_note || ''} onChange={(e) => setSettings({ ...settings, ticket_note: e.target.value })} placeholder="Please bring this ticket to the show, printed or on your phone. It is good for this performance only." />
-            <Field label="Shown when the page is hidden (for anyone who finds the address)" textarea rows={2} value={settings.closed_message || ''} onChange={(e) => setSettings({ ...settings, closed_message: e.target.value })} placeholder="Recital ticket reservations aren't open yet. Check back soon, or email Corrie at shineGHFC@gmail.com with any questions." />
+            <Field label="Page heading while reservations are open" value={settings.page_title || ''} onChange={(e) => setSettings({ ...settings, page_title: e.target.value })} />
+            <Field label="Who can reserve (the highlighted line above the form, before tickets are released to everyone)" textarea rows={3} value={settings.page_intro || ''} onChange={(e) => setSettings({ ...settings, page_intro: e.target.value })} />
+            <Field label="Under the tickets, after a family reserves" textarea rows={3} value={settings.ticket_note || ''} onChange={(e) => setSettings({ ...settings, ticket_note: e.target.value })} />
+            <Field label="Shown when the page is hidden (for anyone who finds the address)" textarea rows={2} value={settings.closed_message || ''} onChange={(e) => setSettings({ ...settings, closed_message: e.target.value })} />
           </>
         ) : (
           <p style={{ background: '#fff8e6', border: '1px solid #f0dca8', padding: '10px 12px', borderRadius: 8, fontSize: 13.5 }}>Editing the rest of the page wording and the main page banner needs migration 46 in the database. Everything else on this screen works now.</p>
@@ -4934,14 +5055,15 @@ function RecitalSettingsTab({ part = 'seats' }) {
           <input type="checkbox" checked={!!settings.home_banner_enabled} onChange={(e) => setSettings({ ...settings, home_banner_enabled: e.target.checked })} style={{ marginTop: 4, width: 'auto', flex: '0 0 auto' }} />
           <span style={{ flex: 1 }}><strong>Show a recital banner at the top of the main page</strong><br /><span style={{ fontSize: 13, color: 'var(--ink-soft)' }}>It links to the tickets page. It only appears while the page status is Coming soon or Open, so it disappears by itself when you set the page back to Hidden after the show.</span></span>
         </label>
-        <Field label="Banner wording (optional)" textarea rows={2} value={settings.home_banner_text || ''} onChange={(e) => setSettings({ ...settings, home_banner_text: e.target.value })} placeholder={settings.page_mode === 'open' ? 'Recital tickets are open! Reserve your seats.' : 'Recital tickets are coming soon.'} />
-        <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '4px 0 0' }}>Blank uses the grey wording, which changes by itself between "coming soon" and "open".</p>
+        <Field label="Banner wording (optional)" textarea rows={2} value={settings.home_banner_text || ''} onChange={(e) => setSettings({ ...settings, home_banner_text: e.target.value })} />
+        <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '4px 0 0' }}>Left as the standard wording, it changes by itself between "coming soon" and "open". Your own wording stays as you wrote it. Press Save below when done.</p>
       </div>}
 
       {part === 'page' && saveRow}
 
       {part === 'emails' && <div className="card card-pad" style={{ marginBottom: 18 }}>
         <h3 style={{ marginTop: 0 }}>Email settings</h3>
+        <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '0 0 12px' }}>These are the general emails, used for every show. To give a show its own confirmation and reminder, use "Emails for each show" further down.</p>
         <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer', marginBottom: 14 }}>
           <input type="checkbox" checked={!!settings.emails_enabled} onChange={(e) => setSettings({ ...settings, emails_enabled: e.target.checked })} style={{ marginTop: 4, width: 'auto', flex: '0 0 auto' }} />
           <span style={{ flex: 1 }}><strong>Allow recital emails to be sent</strong><br /><span style={{ fontSize: 13, color: 'var(--ink-soft)' }}>Leave this off while testing. When it is off, families get no confirmation email, and the reminder button under Tickets & Shows → Reservations can only send a test to you.</span></span>
@@ -5019,8 +5141,9 @@ function RecitalShowsTab() {
   // When (or whether) a show's automatic reminder goes out, in plain words.
   function reminderStatus(s) {
     if (s.reminder_sent_at) return `Sent ${new Date(s.reminder_sent_at).toLocaleDateString()}`
-    if (!showSettings?.auto_reminder_enabled) return 'Automatic reminder is off'
     if (!s.show_date) return 'Needs a show date'
+    if (s.show_date < localDateString()) return <span style={{ color: '#b23838', fontWeight: 600 }}>This date has passed. Check the year: no reminder will go out.</span>
+    if (!showSettings?.auto_reminder_enabled) return 'Automatic reminder is off'
     const d = new Date(s.show_date + 'T00:00'); d.setDate(d.getDate() - (Number(showSettings.auto_reminder_days) || 2))
     const when = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
     return showSettings.emails_enabled ? `Will send ${when}` : `Set for ${when}, but recital emails are off`
@@ -5045,6 +5168,8 @@ function RecitalShowsTab() {
   }, [])
   useEffect(() => { load() }, [load])
   async function save() {
+    if (!String(edit.name || '').trim()) { setSaveErr('Please give the show a name.'); return }
+    if (!edit.show_date) { setSaveErr('Please pick the show date.'); return }
     setSaving(true); setSaveErr('')
     // access_code is not a column on the show. It is saved separately below.
     const access_code = edit.access_code
@@ -5092,7 +5217,7 @@ function RecitalShowsTab() {
             {rows.map((s) => (
               <tr key={s.id} style={!s.active ? { opacity: 0.55 } : undefined}>
                 <td data-label="Name"><strong>{s.name}</strong></td>
-                <td data-label="Date">{s.show_date ? new Date(s.show_date + 'T00:00').toLocaleDateString() : '—'}</td>
+                <td data-label="Date">{s.show_date ? new Date(s.show_date + 'T00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) : '—'}</td>
                 <td data-label="Time">{s.show_time || '—'}</td>
                 <td data-label="Capacity">{s.capacity ?? '—'}</td>
                 <td data-label="Confirmed so far">{counts[s.id] || 0}{s.capacity ? ` / ${s.capacity}` : ''}</td>
@@ -5117,6 +5242,8 @@ function RecitalShowsTab() {
             <Field label="Date" type="date" value={edit.show_date || ''} onChange={(e) => setEdit({ ...edit, show_date: e.target.value })} />
             <Field label="Time" value={edit.show_time || ''} onChange={(e) => setEdit({ ...edit, show_time: e.target.value })} placeholder="e.g. 2:00 PM" />
           </div>
+          {edit.show_date && <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '-6px 0 12px' }}>That date is a <strong>{new Date(edit.show_date + 'T00:00').toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}</strong>. Check the year: reminders and tickets use this date.</p>}
+          {edit.show_date && edit.show_date < localDateString() && <p style={{ fontSize: 13, color: '#b23838', fontWeight: 600, margin: '-6px 0 12px' }}>This date has already passed. Did you mean next year?</p>}
           <Field label="Capacity (only used in Per Show mode — see Settings tab)" type="number" value={edit.capacity ?? ''} onChange={(e) => setEdit({ ...edit, capacity: e.target.value })} />
           <Field label="Access code (optional)" value={edit.access_code || ''} onChange={(e) => setEdit({ ...edit, access_code: e.target.value })} placeholder="e.g. SHINE2PM" />
           <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '4px 0 0' }}>
@@ -5193,7 +5320,7 @@ function RecitalReservationsTab() {
   // the last word of the parent's name, with a blank box to tick off
   // arrivals. Confirmed only: a waitlisted row isn't a seat anyone should
   // be let in on, so putting it on the door sheet would be misleading.
-  // Printed tickets: one per confirmed reservation, three to a page.
+  // Printed tickets: one per guest on each confirmed reservation.
   function printTickets(list) {
     const confirmedOnly = list.filter((r) => r.status === 'confirmed')
     if (!confirmedOnly.length) { alert('There are no confirmed reservations to print tickets for in this selection.'); return }
@@ -5296,13 +5423,19 @@ function RecitalReservationsTab() {
   function reminderTargets(showId) {
     return shows.filter((s) => !showId || s.id === showId).map((s) => ({ show: s, emails: confirmedEmailsFor(s.id) })).filter((x) => x.emails.length)
   }
+  // One show at a time, so each show's families get that show's own
+  // reminder wording (Recital Emails > Emails for each show) when it has
+  // one, and the general wording otherwise.
+  function reminderWording(showId) {
+    const sh = shows.find((s) => s.id === showId)
+    return {
+      subject: (sh?.reminder_subject || '').trim() ? sh.reminder_subject : (emailSettings?.reminder_subject || RECITAL_EMAIL_DEFAULTS.reminder_subject),
+      body: (sh?.reminder_body || '').trim() ? sh.reminder_body : (emailSettings?.reminder_body || RECITAL_EMAIL_DEFAULTS.reminder_body),
+    }
+  }
   function openReminder() {
-    setRemind({
-      showId: showFilter || '',
-      subject: emailSettings?.reminder_subject || RECITAL_EMAIL_DEFAULTS.reminder_subject,
-      body: emailSettings?.reminder_body || RECITAL_EMAIL_DEFAULTS.reminder_body,
-      sending: false, note: '',
-    })
+    const showId = showFilter || shows[0]?.id || ''
+    setRemind({ showId, ...reminderWording(showId), sending: false, note: '' })
   }
   async function sendReminderTest() {
     const { data: { session } } = await supabase.auth.getSession()
@@ -5403,12 +5536,11 @@ function RecitalReservationsTab() {
             {off && <div style={{ background: '#fdf9f0', border: '1px solid #e8cf9f', color: '#a3741f', padding: '10px 12px', borderRadius: 8, fontSize: 13.5, marginBottom: 14 }}>Recital emails are switched off, so nothing will go to families. You can still send a test to yourself. Turn emails on from the Settings &amp; Release tab when you are ready.</div>}
             <div className="field">
               <label>Who gets it</label>
-              <select value={remind.showId} onChange={(e) => setRemind({ ...remind, showId: e.target.value })}>
-                <option value="">Everyone with confirmed tickets, all shows</option>
+              <select value={remind.showId} onChange={(e) => setRemind({ ...remind, showId: e.target.value, ...reminderWording(e.target.value), note: '' })}>
                 {shows.map((s) => <option key={s.id} value={s.id}>{s.name} ({confirmedEmailsFor(s.id).length})</option>)}
               </select>
             </div>
-            <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '-4px 0 10px' }}>Confirmed reservations only, not the waitlist. Each show's families get their own show's name, date and time. Families never see each other's addresses.</p>
+            <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '-4px 0 10px' }}>Confirmed reservations only, not the waitlist. One show at a time, starting from that show's reminder wording. Send it again for the other show. Families never see each other's addresses.</p>
             <Field label="Subject" value={remind.subject} onChange={(e) => setRemind({ ...remind, subject: e.target.value })} />
             <Field label="Message" textarea rows={8} value={remind.body} onChange={(e) => setRemind({ ...remind, body: e.target.value })} />
             <p style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: '.04em', color: 'var(--brass-dark, #a3741f)', fontWeight: 600, margin: '10px 0 4px' }}>Preview{sample ? `: ${sample.name}` : ''}</p>
