@@ -16,8 +16,10 @@ The internal tool for managing classes, students, families, and enrollments. Rep
 - **Announcements** — post breaks/closures with optional start and end dates; they appear as a banner on the public site and expire automatically.
 - **Recital** (its own section in the menu):
   - **Tickets & Shows** — reservations, the door list, printed tickets, the shows with their seat counts and access codes, and Seats & Release (per-family limit, capacity, releasing to everyone).
+  - **Photos > Slideshow timing** (migration 47) — how long each main page photo shows (3 to 6 seconds) and how long the fade lasts (0.5 to 2 seconds).
   - **Tickets Page** — whether the public page is hidden, coming soon or open, the coming soon page, the wording on the page, and an optional recital banner on the main page (wording and banner need migration 46).
-  - **Recital Emails** — confirmation, waitlist and reminder emails, and the automatic reminder before each show.
+  - **Recital Emails** — confirmation, waitlist and reminder emails, and the automatic reminder before each show. Under "Emails for each show" a show can have its own confirmation and reminder wording (migration 48); a show left unticked uses the general wording.
+  - **Tickets:** a family gets one ticket per guest ("Admit 1", "Ticket 2 of 6"), on the website, in the confirmation email, and when printed from Reservations.
 - **Teacher Access** — limited logins for teachers, and which screens each one can see.
 - **Privacy Settings** — what is allowed to appear on printed rosters and lists.
 
@@ -27,7 +29,7 @@ The internal tool for managing classes, students, families, and enrollments. Rep
 - Go to supabase.com, create a new project. Pick a strong database password and save it.
 - When it finishes provisioning, open the **SQL Editor**, paste the entire contents of `schema.sql`, and run it.
 - Then run every `migration-N.sql` file in number order, one at a time, **skipping 2, 3, 4 and 9**. Those four are already built into `schema.sql`, and running them again stops with an "already exists" error.
-- `schema.sql` on its own is NOT the full database. It is the starting point, and the migrations bring it up to date. (Checked November 2026: this exact sequence, through migration 46, builds the same database as the live one.)
+- `schema.sql` on its own is NOT the full database. It is the starting point, and the migrations bring it up to date. (Checked November 2026: this exact sequence, through migration 48, builds the same database as the live one.)
 - Never edit a migration that has already been run. A change goes in a new, higher-numbered migration file.
 
 ### 2. Create your first staff login
