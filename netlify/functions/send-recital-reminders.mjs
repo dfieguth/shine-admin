@@ -6,7 +6,7 @@
 //   - "Allow recital emails to be sent" must be on (the master switch),
 //   - "Send the reminder automatically before each show" must be on,
 //   - the number of days before, and
-//   - the reminder subject and message.
+//   - the reminder subject and message (general, or a show's own).
 //
 // HOW IT AVOIDS SENDING TWICE: each show has a reminder_sent_at stamp.
 // Before sending, this function claims the show by setting that stamp
@@ -104,8 +104,11 @@ export const handler = async () => {
     if (claimErr) { console.error(`send-recital-reminders: could not claim "${show.name}" —`, claimErr); results.push({ show: show.name, error: 'could not claim' }); continue }
     if (!claimed?.length) { results.push({ show: show.name, sent: 0, note: 'already handled by another run' }); continue }
 
-    const subject = fillShow(settings.reminder_subject || DEFAULT_SUBJECT, show).replace(/[\r\n]+/g, ' ').slice(0, 200)
-    const message = fillShow(settings.reminder_body || DEFAULT_BODY, show)
+    // A show's own reminder wording (Recital Emails > each show, migration
+    // 48) wins over the general wording, which wins over the built-in text.
+    const own = (v) => (String(v || '').trim() ? v : null)
+    const subject = fillShow(own(show.reminder_subject) || settings.reminder_subject || DEFAULT_SUBJECT, show).replace(/[\r\n]+/g, ' ').slice(0, 200)
+    const message = fillShow(own(show.reminder_body) || settings.reminder_body || DEFAULT_BODY, show)
     let sent = 0
     const failures = []
     for (let i = 0; i < emails.length; i += BATCH) {
