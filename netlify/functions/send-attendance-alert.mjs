@@ -21,8 +21,22 @@
 //
 // Each alert still goes out once per student, per class, per threshold,
 // per period: the attendance_alerts_sent row is the lock. If the email
-// fails, the lock is removed so the next save (or the "Check all students"
-// button) tries again.
+// fails, the lock is removed so the "Check all students" button (or the
+// next new mark) tries again.
+//
+// ONE CHANCE PER CLASS DAY (migration-50): when the attendance sheet asks,
+// it also sends the class date. The database wrote that day down in
+// attendance_alert_days the first time the student was saved as Tardy or
+// Absent for it. This function "uses up" that day the first time it is
+// asked about it; after that, any change to the same day (Tardy to Absent,
+// cleared and marked again, Present and back) sends nothing. Until
+// migration-50 is run, the table is missing and this falls back to the
+// old rule (only a NEW tardy or absence, of the kind just marked).
+//
+// When a student is past more than one threshold of the same kind at once
+// (say a 2nd tardy alert never went out and this is the 3rd), only the
+// highest one is emailed and the lower one is marked as done, so a family
+// never gets two alerts in one go.
 //
 // Environment variables (all already set on the shine-admin site):
 //   VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY,
@@ -84,15 +98,53 @@ export const handler = async (event) => {
     return json(500, { ok: false, error: 'Could not verify your sign-in' })
   }
 
-  let enrollmentId
-  try { enrollmentId = JSON.parse(event.body || '{}').enrollment_id } catch { return json(400, { ok: false, error: 'Bad request body' }) }
+  // kind ('tardy' or 'absent', optional): only check that kind of alert.
+  // The attendance sheet sends it for a NEW tardy or absence, so marking
+  // someone tardy never sends an absence alert that had been waiting (for
+  // example after a Tardy-to-Absent correction, which sends nothing).
+  // Without it (the "Check all students" button), every alert is checked.
+  // class_date (optional, YYYY-MM-DD): the day that was just marked. With
+  // it, the day only gets one chance to send an alert (see the top).
+  let enrollmentId, kind, classDate
+  try { ({ enrollment_id: enrollmentId, kind, class_date: classDate } = JSON.parse(event.body || '{}')) } catch { return json(400, { ok: false, error: 'Bad request body' }) }
+  if (kind != null && kind !== 'tardy' && kind !== 'absent') return json(400, { ok: false, error: 'Bad alert kind' })
   if (typeof enrollmentId !== 'string' || !UUID.test(enrollmentId)) return json(400, { ok: false, error: 'Bad enrollment id' })
+  if (classDate != null && (typeof classDate !== 'string' || !DATE.test(classDate))) return json(400, { ok: false, error: 'Bad class date' })
 
   const admin = createClient(supabaseUrl, serviceRoleKey)
 
+  // Use up this day's one chance. The update only matches a day that was
+  // written down and not checked yet, so only one call can ever win it.
+  let claimed = false
+  if (classDate) {
+    const { data: dayRows, error: dayErr } = await admin.from('attendance_alert_days')
+      .update({ alert_checked: true })
+      .eq('enrollment_id', enrollmentId).eq('class_date', classDate).eq('alert_checked', false)
+      .select('first_status')
+    if (dayErr && !isMissingTable(dayErr)) {
+      console.error('send-attendance-alert: could not check the class day —', dayErr)
+      return json(500, { ok: false, error: 'Could not check the class day' })
+    }
+    if (!dayErr) {
+      // Nothing matched: this day already had its chance (or was never a
+      // tardy or absence). A change to a day that was already marked.
+      if (!dayRows?.length) return json(200, { ok: true, sent: 0, failed: 0, skipped: 'already_marked' })
+      claimed = true
+      // The kind that counts is the first one saved that day.
+      if (dayRows[0].first_status === 'tardy' || dayRows[0].first_status === 'absent') kind = dayRows[0].first_status
+    }
+  }
+  // If something goes wrong and the email could not go out, the day gets
+  // its chance back so a retry can still send it.
+  const giveBack = async () => {
+    if (!claimed) return
+    const { error } = await admin.from('attendance_alert_days').update({ alert_checked: false }).eq('enrollment_id', enrollmentId).eq('class_date', classDate)
+    if (error) console.error('send-attendance-alert: could not give the class day back —', error)
+  }
+
   // The alert period, from Admin > Attendance (stored in Site Content).
   const { data: periodRows, error: periodErr } = await admin.from('site_content').select('key, value').in('key', ['attendance_period_start', 'attendance_period_end'])
-  if (periodErr) { console.error('send-attendance-alert: could not read the alert period —', periodErr); return json(500, { ok: false, error: 'Could not read the alert period' }) }
+  if (periodErr) { console.error('send-attendance-alert: could not read the alert period —', periodErr); await giveBack(); return json(500, { ok: false, error: 'Could not read the alert period' }) }
   const period = Object.fromEntries((periodRows || []).map((r) => [r.key, String(r.value || '').trim()]))
   const start = period.attendance_period_start, end = period.attendance_period_end
   if (!DATE.test(start || '') || !DATE.test(end || '')) return json(200, { ok: true, sent: 0, failed: 0, reason: 'no_period' })
@@ -100,17 +152,23 @@ export const handler = async (event) => {
   const { data: enr, error: enrErr } = await admin.from('enrollments')
     .select('id, status, students(first_name, last_name, families(email, parent_first_name)), classes(name)')
     .eq('id', enrollmentId).maybeSingle()
-  if (enrErr) { console.error('send-attendance-alert: could not read the enrollment —', enrErr); return json(500, { ok: false, error: 'Could not read the enrollment' }) }
+  if (enrErr) { console.error('send-attendance-alert: could not read the enrollment —', enrErr); await giveBack(); return json(500, { ok: false, error: 'Could not read the enrollment' }) }
   if (!enr || !enr.students) return json(200, { ok: true, sent: 0, failed: 0, reason: 'no_enrollment' })
 
   const { data: att, error: attErr } = await admin.from('attendance').select('status')
     .eq('enrollment_id', enrollmentId).gte('class_date', start).lte('class_date', end)
-  if (attErr) { console.error('send-attendance-alert: could not count attendance —', attErr); return json(500, { ok: false, error: 'Could not count attendance' }) }
+  if (attErr) { console.error('send-attendance-alert: could not count attendance —', attErr); await giveBack(); return json(500, { ok: false, error: 'Could not count attendance' }) }
   const counts = { tardy: 0, absent: 0 }
   for (const a of att || []) if (a.status === 'tardy' || a.status === 'absent') counts[a.status]++
 
-  const due = CHECKS.filter((c) => counts[c.word] >= c.n)
+  const due = CHECKS.filter((c) => (!kind || c.word === kind) && counts[c.word] >= c.n)
   if (!due.length) return json(200, { ok: true, sent: 0, failed: 0 })
+  // Only the highest threshold reached of each kind is emailed. The lower
+  // ones are only marked as done (after the highest one went out fine).
+  const top = {}
+  for (const c of due) if (!top[c.word] || c.n > top[c.word].n) top[c.word] = c
+  const toEmail = Object.values(top)
+  const toMarkDone = due.filter((c) => top[c.word] !== c)
 
   const studentName = `${enr.students.first_name || ''} ${enr.students.last_name || ''}`.trim() || 'Your dancer'
   const fam = enr.students.families || {}
@@ -123,11 +181,12 @@ export const handler = async (event) => {
 
   let sent = 0, failed = 0
   const problems = []
-  for (const c of due) {
+  const failedWords = new Set()
+  for (const c of toEmail) {
     // The lock. A duplicate means this alert already went out: skip it.
     const { error: lockErr } = await admin.from('attendance_alerts_sent').insert({ enrollment_id: enrollmentId, alert_type: c.type, period_start: start })
     if (lockErr) {
-      if (lockErr.code !== '23505') { failed++; problems.push(`tracking table error: ${lockErr.message}`); console.error(`send-attendance-alert: could not record "${c.type}" —`, lockErr) }
+      if (lockErr.code !== '23505') { failed++; failedWords.add(c.word); problems.push(`tracking table error: ${lockErr.message}`); console.error(`send-attendance-alert: could not record "${c.type}" —`, lockErr) }
       continue
     }
     const { subject, message } = alertEmail({ parentFirstName: fam.parent_first_name, studentName, className: enr.classes?.name, ord: c.n === 2 ? '2nd' : '3rd', word: c.word, n: c.n, periodStart: start, periodEnd: end })
@@ -150,12 +209,26 @@ export const handler = async (event) => {
       console.error(`send-attendance-alert: email failed for "${c.type}" (enrollment ${enrollmentId}), releasing the lock so it is retried —`, e)
       await admin.from('attendance_alerts_sent').delete().eq('enrollment_id', enrollmentId).eq('alert_type', c.type).eq('period_start', start)
       failed++
+      failedWords.add(c.word)
       problems.push(String(e?.message || e))
     }
   }
+  // The lower thresholds: marked as done so they never go out on their own
+  // later. A duplicate means it was already done.
+  for (const c of toMarkDone) {
+    if (failedWords.has(c.word)) continue
+    const { error: lockErr } = await admin.from('attendance_alerts_sent').insert({ enrollment_id: enrollmentId, alert_type: c.type, period_start: start })
+    if (lockErr && lockErr.code !== '23505') console.error(`send-attendance-alert: could not mark "${c.type}" as done —`, lockErr)
+  }
+  if (failed) await giveBack()
   return json(failed ? 500 : 200, { ok: !failed, sent, failed, problems })
 }
 
+// Migration 50 not run yet: the table isn't there.
+function isMissingTable(err) {
+  const msg = String(err?.message || '')
+  return err?.code === '42P01' || err?.code === 'PGRST205' || (/attendance_alert_days/.test(msg) && /does not exist|schema cache|not find/i.test(msg))
+}
 function json(statusCode, payload) {
   return { statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
 }
