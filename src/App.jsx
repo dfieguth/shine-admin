@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from './supabaseClient'
 
 /* ============================================================
@@ -2928,6 +2928,15 @@ function Attendance({ myTeacherId }) {
   const [roster, setRoster] = useState(null)
   const [saving, setSaving] = useState(false)
   const [savedMsg, setSavedMsg] = useState('')
+  // Shows a message next to Save for a few seconds. Only the newest
+  // message's timer can clear it, so an older save never wipes a newer
+  // save's message early.
+  const msgTimer = useRef(null)
+  function flashMsg(msg, ms) {
+    clearTimeout(msgTimer.current)
+    setSavedMsg(msg)
+    msgTimer.current = setTimeout(() => setSavedMsg((m) => m === msg ? '' : m), ms)
+  }
   const [period, setPeriod] = useState({ start: '', end: '' })
   const [editingPeriod, setEditingPeriod] = useState(false)
   const [existingSheet, setExistingSheet] = useState(false) // true when the selected class+date already has saved marks — makes clear this is an EDIT, not a fresh sheet
@@ -3070,6 +3079,10 @@ function Attendance({ myTeacherId }) {
       parentFirstName: e.students?.families?.parent_first_name || '',
       status: existing[e.id]?.status ?? '',
       reason: existing[e.id]?.reason ?? '',
+      // What is saved in the database right now. Used on Save to tell a
+      // NEW tardy or absence (which can send a parent alert) from a
+      // correction between Tardy and Absent (which never does).
+      savedStatus: existing[e.id]?.status ?? '',
     })))
   }, [classId, date])
   useEffect(() => { loadRoster() }, [loadRoster])
@@ -3098,20 +3111,26 @@ function Attendance({ myTeacherId }) {
   // browser through send-broadcast, which refuses teacher logins, and
   // teachers cannot read family contacts, so a teacher's save never sent
   // the parent an alert. One call per enrollment keeps each class separate.
-  async function checkAlertsForEnrollment(r) {
+  // kind and classDate are sent for a mark just saved on the sheet: the
+  // server then checks only that kind, and lets each class day set off an
+  // alert only once (migration-50). "Check all students" sends neither.
+  async function checkAlertsForEnrollment(r, kind, classDate) {
     if (!period.start || !period.end || !r.enrollment_id) return { sent: 0, failed: 0 }
     try {
       const { data: { session } } = await supabase.auth.getSession()
       if (!session?.access_token) return { sent: 0, failed: 1, problems: ['Not signed in'] }
+      const body = { enrollment_id: r.enrollment_id }
+      if (kind) body.kind = kind
+      if (classDate) body.class_date = classDate
       const res = await fetch('/.netlify/functions/send-attendance-alert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-        body: JSON.stringify({ enrollment_id: r.enrollment_id }),
+        body: JSON.stringify(body),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok && !data.failed) return { sent: data.sent || 0, failed: 1, problems: [data.error || `HTTP ${res.status}`] }
       if (data.failed) console.error(`Attendance alert: problem for enrollment ${r.enrollment_id} —`, data.problems)
-      return { sent: data.sent || 0, failed: data.failed || 0, problems: data.problems || [] }
+      return { sent: data.sent || 0, failed: data.failed || 0, problems: data.problems || [], skipped: data.skipped === 'already_marked' }
     } catch (e) {
       console.error('Attendance alert: could not reach send-attendance-alert —', e)
       return { sent: 0, failed: 1, problems: [String(e?.message || e)] }
@@ -3170,31 +3189,54 @@ function Attendance({ myTeacherId }) {
         return
       }
     }
-    setSaving(false); setSavedMsg('Saved ✓')
-    // Alert checks still run after the save confirms, so the "Saved"
-    // message never waits on email. But they are no longer silent: these
-    // used to be fire-and-forget with results only in the browser console,
-    // so from Corrie's side "no alert was due" and "the alert email failed"
-    // looked identical. The outcome now shows up next to Save.
+    setSaving(false); clearTimeout(msgTimer.current); setSavedMsg('Saved ✓')
+    // Alert checks run after the save confirms, so the "Saved" message
+    // never waits on email, and the outcome shows up next to Save.
+    //
+    // ONLY NEW marks can send an alert: a student who was blank or Present
+    // and is now Tardy or Absent. Re-saving a sheet, or fixing a mark
+    // between Tardy and Absent (say a teacher tapped the wrong one), sends
+    // nothing. Before, every save re-checked every tardy and absent student
+    // on the sheet, so correcting a sheet could set off a burst of emails
+    // to parents and to Corrie. A new mark only checks its own kind (a new
+    // tardy checks tardy alerts, a new absence checks absence alerts).
+    //
+    // On top of that, the server lets each class day set off an alert only
+    // ONCE (migration-50). So a mark that was cleared and saved, then
+    // marked again, sends nothing either: the server answers "already
+    // marked" and it is counted as a change below.
     const currentClassName = currentClass?.name || ''
-    const due = roster.filter((r) => r.status === 'tardy' || r.status === 'absent')
-    if (!due.length) { setTimeout(() => setSavedMsg((m) => m === 'Saved ✓' ? '' : m), 2500); return }
+    const savedDate = date
+    const isMiss = (st) => st === 'tardy' || st === 'absent'
+    const due = roster.filter((r) => isMiss(r.status) && !isMiss(r.savedStatus))
+    let changes = roster.filter((r) => isMiss(r.status) && isMiss(r.savedStatus) && r.status !== r.savedStatus).length
+    // What is in the database now matches the sheet.
+    setRoster((list) => (list || []).map((r) => ({ ...r, savedStatus: r.status })))
+    const changesMsg = (n) => `Saved ✓ — ${n} change${n === 1 ? '' : 's'} to a mark already saved for this day, no alert emails sent.`
+    if (!due.length) {
+      if (changes) flashMsg(changesMsg(changes), 6000)
+      else flashMsg('Saved ✓', 2500)
+      return
+    }
     ;(async () => {
       let sent = 0, failed = 0
       const problems = []
       for (const r of due) {
-        const res = await checkAlertsForEnrollment({ ...r, className: currentClassName })
+        const res = await checkAlertsForEnrollment({ ...r, className: currentClassName }, r.status, savedDate)
         sent += res?.sent || 0
         failed += res?.failed || 0
+        if (res?.skipped) changes++
         if (res?.problems) problems.push(...res.problems)
       }
       if (failed) {
+        clearTimeout(msgTimer.current)
         setSavedMsg(`Saved ✓ — but ${failed} attendance alert email${failed === 1 ? '' : 's'} could not be sent (${problems[0] || 'see browser console'}).`)
       } else if (sent) {
-        setSavedMsg(`Saved ✓ — ${sent} attendance alert email${sent === 1 ? '' : 's'} sent.`)
-        setTimeout(() => setSavedMsg((m) => m.startsWith('Saved ✓ —') ? '' : m), 6000)
+        flashMsg(`Saved ✓ — ${sent} attendance alert email${sent === 1 ? '' : 's'} sent.${changes ? ` ${changes} change${changes === 1 ? '' : 's'} to a mark already saved for this day sent nothing.` : ''}`, 6000)
+      } else if (changes) {
+        flashMsg(changesMsg(changes), 6000)
       } else {
-        setTimeout(() => setSavedMsg((m) => m === 'Saved ✓' ? '' : m), 2500)
+        flashMsg('Saved ✓', 2500)
       }
     })()
   }
@@ -3283,7 +3325,8 @@ function Attendance({ myTeacherId }) {
           )}
           <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginTop: 8, marginBottom: 0 }}>
             2nd/3rd tardy and 2nd/3rd absence alerts email the parent (and shineGHFC@gmail.com) automatically, counted within this date range only. Update this at the start of each new semester — each alert only ever sends once per student per threshold per period, so changing the dates here starts a fresh count.
-            {' '}<strong>Alerts only check automatically when you save NEW attendance</strong> — if you set or change the period after attendance already exists, use "Check all students against this period" above to catch anything already due, since nothing re-checks old data on its own.
+            {' '}<strong>Each class day can only set off an alert once:</strong> the first time a student is saved as Tardy or Absent for that day. After that, changing that day's mark (Tardy to Absent, unchecked and marked again, Present and back) never sends an email, and neither does saving the same sheet again. The counts still follow what the sheet says.
+            {' '}If you set or change the period after attendance already exists, "Check all students against this period" above sends anything already due. It checks everyone, including counts that changed through corrections, so only press it when you mean to.
           </p>
         </div>
       )}
