@@ -29,7 +29,7 @@ The internal tool for managing classes, students, families, and enrollments. Rep
 - Go to supabase.com, create a new project. Pick a strong database password and save it.
 - When it finishes provisioning, open the **SQL Editor**, paste the entire contents of `schema.sql`, and run it.
 - Then run every `migration-N.sql` file in number order, one at a time, **skipping 2, 3, 4 and 9**. Those four are already built into `schema.sql`, and running them again stops with an "already exists" error.
-- `schema.sql` on its own is NOT the full database. It is the starting point, and the migrations bring it up to date. (Checked November 2026: this exact sequence, through migration 48, builds the same database as the live one.)
+- `schema.sql` on its own is NOT the full database. It is the starting point, and the migrations bring it up to date. (Checked November 2026: this exact sequence, through migration 49, builds the same database as the live one.)
 - Never edit a migration that has already been run. A change goes in a new, higher-numbered migration file.
 
 ### 2. Create your first staff login
@@ -70,5 +70,8 @@ No data lives only in the app. The database is the source of truth, and `schema.
 
 ## Notes
 - This is the free-ministry version: no billing or tuition by design. Recital tickets are free reservations, not sales.
-- The `netlify/functions` folder holds the server-side pieces (email, password reset, login removal, meeting reminders). The scheduled meeting reminder runs at 01:00 UTC, which is 5 PM Pacific in winter and 6 PM in summer. The scheduled recital reminder runs at 17:00 UTC, which is 9 AM Pacific in winter and 10 AM in summer.
+- The `netlify/functions` folder holds the server-side pieces (email, password reset, login removal, meeting reminders, attendance alerts). `send-attendance-alert.mjs` sends the 2nd/3rd tardy and absence emails: it reads the alert period, the counts and the family's email itself, so it works when a teacher login saves attendance (teachers cannot read family contacts or use send-broadcast). It needs no new settings. The scheduled meeting reminder runs at 01:00 UTC, which is 5 PM Pacific in winter and 6 PM in summer. The scheduled recital reminder runs at 17:00 UTC, which is 9 AM Pacific in winter and 10 AM in summer.
 - The public site is a separate project that shares this same Supabase database.
+
+## Recital: tickets or a head count (migration 49)
+Recital > Tickets & Shows > Seats & Release has "Tickets or just a head count?". Reservation only: families reserve a number of seats and give their name at the door (no tickets on screen, in the email or to print; the door list has one box per guest). Printable tickets: one ticket per guest as before. The Reservations tab always opens with "How many are coming" per show (people, families, seats left, waitlist), and the Dashboard shows the total.
