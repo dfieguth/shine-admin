@@ -211,7 +211,8 @@ function rosterSectionHtml({ cls, enrolled, waitlist, priv, opts }) {
   // names have no business on a sheet that gets passed around a room.
   const showWait = !priv?.hide_waitlist && waitlist.length > 0
   const nm = (r) => (r.students ? esc(`${r.students.first_name} ${r.students.last_name}`) : '—')
-  const teacher = cls.teachers?.name || cls.instructor_name || ''
+  // "Show teacher names" in Privacy Settings (on unless switched off).
+  const teacher = priv?.show_teacher_names === false ? '' : (cls.teachers?.name || cls.instructor_name || '')
   const room = cls.rooms?.name || cls.location || ''
   const signin = opts.layout === 'signin'
   const weeks = signin ? opts.weeks : 8
@@ -232,8 +233,11 @@ function rosterSectionHtml({ cls, enrolled, waitlist, priv, opts }) {
   }
   const cell = signin ? '<td class="box"></td>' : '<td>&nbsp;</td>'
   const blanks = cell.repeat(signin ? weeks * 2 : weeks)
+  // The Emergency column used to print empty for every student. It now
+  // shows the family's emergency contact (name, relationship, phone).
+  const emg = (r) => { const f = r.students?.families; return f ? [f.emergency_contact_name, f.emergency_contact_relationship && `(${f.emergency_contact_relationship})`, f.emergency_contact_phone].filter(Boolean).join(' ') : '' }
   const studentRows = enrolled.map((r, i) =>
-    `<tr><td class="n">${i + 1}</td><td>${nm(r)}</td>${showAge ? `<td>${esc(r.students?.grade || '')}</td>` : ''}${showEmg ? '<td>&nbsp;</td>' : ''}${extras.map((f) => `<td class="x">${esc(f.get(r.students || {}) || '')}</td>`).join('')}${blanks}</tr>`).join('')
+    `<tr><td class="n">${i + 1}</td><td>${nm(r)}</td>${showAge ? `<td>${esc(r.students?.grade || '')}</td>` : ''}${showEmg ? `<td class="x">${esc(emg(r))}</td>` : ''}${extras.map((f) => `<td class="x">${esc(f.get(r.students || {}) || '')}</td>`).join('')}${blanks}</tr>`).join('')
   // Two spare rows at the bottom for a late add. (The old version tried to
   // repeat the whole row but only repeated the closing tag, which printed
   // one malformed row instead of two.)
@@ -509,25 +513,31 @@ function Dashboard({ go }) {
       // means. Pulling the rows (rather than a head-count) is what makes
       // the "needs a class" number possible too, since that one depends on
       // whether each student has any enrolled class.
-      const [students, families, classes, regs, enr] = await Promise.all([
-        supabase.from('students').select('id, season_status'),
+      const [students, families, classes, regs, enr, recital] = await Promise.all([
+        supabase.from('students').select('id, season_status, notes'),
         supabase.from('families').select('id', { count: 'exact', head: true }),
         supabase.from('classes').select('id', { count: 'exact', head: true }).eq('active', true),
-        supabase.from('registrations').select('id', { count: 'exact', head: true }).eq('processed', false),
+        // Registrations are saved as already processed (they enroll right
+        // away), so the old "processed = false" count was always 0. This is
+        // the number that means something: how many came in this week.
+        supabase.from('registrations').select('id', { count: 'exact', head: true }).gte('submitted_date', new Date(Date.now() - 7 * 86400000).toISOString()),
         supabase.from('enrollments').select('student_id').eq('status', 'enrolled'),
+        // Recital head count (confirmed seats across all shows).
+        supabase.rpc('ticket_counts_by_show'),
       ])
       const studentRows = students.data || []
       const hasClass = new Set((enr.data || []).map((e) => e.student_id))
       const activeStudents = studentRows.filter((s) => (s.season_status || 'active') === 'active').length
       // Same definition the Needs a Class screen uses, so the two numbers
       // always agree.
-      const needsClass = studentRows.filter((s) => (s.season_status || 'active') === 'inactive' && !hasClass.has(s.id)).length
+      const needsClass = studentRows.filter((s) => (s.season_status || 'active') === 'inactive' && !hasClass.has(s.id) && !isMergedDuplicate(s)).length
       setStats({
         students: activeStudents,
         needsClass,
         families: families.count ?? 0,
         classes: classes.count ?? 0,
         newReg: regs.count ?? 0,
+        recitalPeople: (recital.data || []).reduce((n, r) => n + (Number(r.confirmed_count) || 0), 0),
       })
     })()
   }, [])
@@ -542,12 +552,16 @@ function Dashboard({ go }) {
         <div className="stat"><div className="num">{stats.families}</div><div className="label">Families</div></div>
         <div className="stat"><div className="num">{stats.classes}</div><div className="label">Active classes</div></div>
         <div className="stat accent" style={{ cursor: 'pointer' }} onClick={() => go('registrations')}>
-          <div className="num">{stats.newReg}</div><div className="label">New registrations</div></div>
+          <div className="num">{stats.newReg}</div><div className="label">Registrations this week</div></div>
+        {stats.recitalPeople > 0 && (
+          <div className="stat" style={{ cursor: 'pointer' }} onClick={() => go('recital')}>
+            <div className="num">{stats.recitalPeople}</div><div className="label">Coming to the recital</div></div>
+        )}
       </div>
       {stats.newReg > 0 && (
         <div className="card card-pad">
-          <strong>{stats.newReg} new registration{stats.newReg > 1 ? 's' : ''} waiting.</strong>{' '}
-          <button className="btn small" style={{ marginLeft: 8 }} onClick={() => go('registrations')}>Review now</button>
+          <strong>{stats.newReg} registration{stats.newReg > 1 ? 's' : ''} in the last 7 days.</strong>{' '}
+          <button className="btn small" style={{ marginLeft: 8 }} onClick={() => go('registrations')}>See them</button>
         </div>
       )}
     </>
@@ -637,6 +651,10 @@ function Classes({ onOpenRoster }) {
   }
   if (!rows) return <div className="loading">Loading…</div>
   const allSeasons = [...new Set(rows.map((c) => c.season || 'unlabeled'))]
+  // A class added while "All seasons" is showing used to get the database's
+  // old default season ("2025-2026"), and the public schedule only shows the
+  // newest season, so the new class never appeared there.
+  const newestSeason = rows.map((c) => c.season).filter(Boolean).sort().reverse()[0] || ''
   let visible = seasonFilter ? rows.filter((c) => (c.season || 'unlabeled') === seasonFilter) : rows
   visible = applySort(visible, sort, {
     // Compound sort keys: primary field first, then a zero-padded day index
@@ -656,7 +674,7 @@ function Classes({ onOpenRoster }) {
     <>
       <div className="page-head">
         <div><h1>Classes</h1><p>Add or edit a class. Retire pauses a class (and can be restored); delete removes it permanently, from the Edit screen.</p></div>
-        <button className="btn" onClick={() => { setClsErr(''); setEdit({ ...BLANK_CLASS, season: seasonFilter || undefined }) }}>Add class</button>
+        <button className="btn" onClick={() => { setClsErr(''); setEdit({ ...BLANK_CLASS, season: seasonFilter || newestSeason || currentSeasonLabel() }) }}>Add class</button>
       </div>
       {allSeasons.length > 1 && (
         <div className="toolbar">
@@ -672,7 +690,7 @@ function Classes({ onOpenRoster }) {
       )}
       <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginBottom: 8 }}>Click any column heading below to sort by it.</p>
       {visible.length === 0 ? (
-        <div className="card"><div className="empty"><h3>No classes yet</h3><p>Add your first class to start building the schedule.</p><button className="btn" onClick={() => setEdit({ ...BLANK_CLASS })}>Add class</button></div></div>
+        <div className="card"><div className="empty"><h3>No classes yet</h3><p>Add your first class to start building the schedule.</p><button className="btn" onClick={() => setEdit({ ...BLANK_CLASS, season: seasonFilter || newestSeason || currentSeasonLabel() })}>Add class</button></div></div>
       ) : (
         <div className="table-wrap"><table>
           <thead><tr><SortTh label="Class" sortKey="class" sort={sort} /><SortTh label="Level" sortKey="level" sort={sort} /><SortTh label="When" sortKey="day" sort={sort} /><SortTh label="Room" sortKey="room" sort={sort} /><SortTh label="Instructor" sortKey="teacher" sort={sort} /><SortTh label="Status" sortKey="status" sort={sort} /><th></th></tr></thead>
@@ -694,7 +712,7 @@ function Classes({ onOpenRoster }) {
                 <td data-label="Status"><span className={`pill ${c.active ? 'enrolled' : 'inactive'}`}>{c.active ? 'Active' : 'Retired'}</span></td>
                 <td><div className="row-actions">
                   <button className="btn ghost small" onClick={() => setViewingClass(c)}>View</button>
-                  <button className="btn ghost small" onClick={() => setEdit(c)}>Edit</button>
+                  <button className="btn ghost small" onClick={() => { setClsErr(''); setEdit(c) }}>Edit</button>
                   <button className="btn ghost small" onClick={() => toggleActive(c)}>{c.active ? 'Retire' : 'Restore'}</button>
                 </div></td>
               </tr>
@@ -908,13 +926,25 @@ function Families() {
   // so it stays correct even if this gets run on a different day.
   const [bulkPreview, setBulkPreview] = useState(false)
   const [bulkBusy, setBulkBusy] = useState(false)
+  // Only records that share an email or phone with the one kept are merged
+  // here. Two different families with the same parent name (it happens)
+  // are left alone for Corrie to review by hand.
+  function familyBulkPlan() {
+    return dupeGroups.map((group) => {
+      const sorted = group.slice().sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
+      const survivor = sorted[0]
+      const losers = sorted.slice(1)
+      return { survivor, merge: losers.filter((l) => sameFamilyContact(l, survivor)), skip: losers.filter((l) => !sameFamilyContact(l, survivor)) }
+    })
+  }
   async function runBulkMergeAll() {
     setBulkBusy(true)
     const failed = []
-    for (const group of dupeGroups) {
-      const survivor = group.slice().sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))[0]
-      const others = group.filter((f) => f.id !== survivor.id)
-      for (const loser of others) {
+    const skipped = []
+    for (const plan of familyBulkPlan()) {
+      const survivor = plan.survivor
+      for (const l of plan.skip) skipped.push(`${l.parent_first_name} ${l.parent_last_name}`)
+      for (const loser of plan.merge) {
         const { error: repointErr } = await supabase.from('students').update({ family_id: survivor.id }).eq('family_id', loser.id)
         if (repointErr) {
           console.error('Families bulk merge: re-pointing students failed for', loser.id, repointErr)
@@ -929,7 +959,10 @@ function Families() {
       }
     }
     setBulkBusy(false); setBulkPreview(false)
-    if (failed.length) alert(`Most merges completed, but these need a second look: ${failed.join(', ')}`)
+    const msgs = []
+    if (failed.length) msgs.push(`These need a second look: ${failed.join(', ')}.`)
+    if (skipped.length) msgs.push(`Not merged because the email and phone are different, so they may be different families: ${[...new Set(skipped)].join(', ')}. Use Review to merge them by hand if they are the same family.`)
+    if (msgs.length) alert(msgs.join('\n\n'))
     load()
   }
 
@@ -1107,26 +1140,22 @@ function Families() {
           saveLabel={bulkBusy ? 'Merging…' : `Merge all ${dupeGroups.length}`}
         >
           <p style={{ fontSize: 14.5, marginBottom: 12 }}>
-            In every group below, the record with the most recent "Created" date is kept — everyone else's students move onto
-            it, and the older record(s) get archived. Review the list before confirming:
+            In every group below, the record with the most recent "Created" date is kept, and the students on the others move onto
+            it. Only records with the same email or phone are merged; same name with different contact details is left for you to
+            review by hand. Review the list before confirming:
           </p>
           <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 8 }}>
-            {dupeGroups.map((group, gi) => {
-              const sorted = group.slice().sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
-              const survivor = sorted[0]
-              const losers = sorted.slice(1)
-              return (
-                <div key={gi} style={{ padding: '10px 12px', borderBottom: gi < dupeGroups.length - 1 ? '1px solid var(--line)' : 'none', fontSize: 13 }}>
-                  <span style={{ color: '#2f7d5b', fontWeight: 600 }}>KEEP</span> {survivor.parent_first_name} {survivor.parent_last_name}
-                  {' '}({survivor.created_at ? new Date(survivor.created_at).toLocaleDateString() : 'unknown'})
-                  <br />
-                  <span style={{ color: 'var(--ink-soft)' }}>
-                    archives {losers.length} older record{losers.length > 1 ? 's' : ''} from{' '}
-                    {[...new Set(losers.map((l) => l.created_at ? new Date(l.created_at).toLocaleDateString() : 'unknown'))].join(', ')}
-                  </span>
-                </div>
-              )
-            })}
+            {familyBulkPlan().map(({ survivor, merge, skip }, gi, all) => (
+              <div key={gi} style={{ padding: '10px 12px', borderBottom: gi < all.length - 1 ? '1px solid var(--line)' : 'none', fontSize: 13 }}>
+                <span style={{ color: '#2f7d5b', fontWeight: 600 }}>KEEP</span> {survivor.parent_first_name} {survivor.parent_last_name}
+                {' '}({survivor.created_at ? new Date(survivor.created_at).toLocaleDateString() : 'unknown'})
+                <br />
+                <span style={{ color: 'var(--ink-soft)' }}>
+                  {merge.length ? `archives ${merge.length} older record${merge.length > 1 ? 's' : ''} with the same email or phone` : 'nothing merged'}
+                  {skip.length ? ` · leaves ${skip.length} alone (different email and phone)` : ''}
+                </span>
+              </div>
+            ))}
           </div>
           <p style={{ fontSize: 13, color: 'var(--ink-soft)', marginTop: 12 }}>
             As before, this doesn't copy contact info — it only moves students and archives the older records. Everything here
@@ -1136,6 +1165,28 @@ function Families() {
       )}
     </>
   )
+}
+
+// A student record retired by the duplicate merge. It is tagged in its
+// notes so it never shows up on "Needs a Class" (it has no classes because
+// they were moved onto the record that was kept, not because it needs one).
+const MERGED_TAG = '[Merged duplicate]'
+function isMergedDuplicate(s) { return String(s?.notes || '').includes(MERGED_TAG) }
+// Two student records are safe to merge without asking only when they are
+// clearly the same child: same family, same parent email, or same birthday.
+function sameChild(a, b) {
+  if (a.family_id && a.family_id === b.family_id) return true
+  const ea = String(a.families?.email || '').trim().toLowerCase(), eb = String(b.families?.email || '').trim().toLowerCase()
+  if (ea && ea === eb) return true
+  return !!(a.birthday && a.birthday === b.birthday)
+}
+// Two family records are safe to merge without asking only when they share
+// an email address or a phone number, not just a name.
+function sameFamilyContact(a, b) {
+  const ea = String(a.email || '').trim().toLowerCase(), eb = String(b.email || '').trim().toLowerCase()
+  if (ea && ea === eb) return true
+  const pa = String(a.phone || '').replace(/\D/g, '').slice(-10), pb = String(b.phone || '').replace(/\D/g, '').slice(-10)
+  return pa.length >= 7 && pa === pb
 }
 
 const BLANK_STUDENT = { first_name: '', last_name: '', grade: '', level: 'Beginner', family_id: '', season_status: 'inactive', medical_notes: '', notes: '' }
@@ -1215,13 +1266,13 @@ function Students({ needsClassOnly = false } = {}) {
     const [s, f, enr] = await Promise.all([
       supabase.from('students').select('*, families(*)').order('last_name'),
       supabase.from('families').select('id, parent_first_name, parent_last_name').order('parent_last_name'),
-      supabase.from('enrollments').select('id, student_id, status, classes(name)'),
+      supabase.from('enrollments').select('id, student_id, class_id, status, classes(name)'),
     ])
     setRows(s.data || []); setFamilies(f.data || [])
     const em = {}
-    const eids = {} // student_id -> ALL their enrollment ids (any status) — used by the duplicate-merge tool below to move enrollments over, not just for display
+    const eids = {} // student_id -> ALL their enrollments (id, class, status), used by the duplicate merge below
     for (const e of enr.data || []) {
-      (eids[e.student_id] = eids[e.student_id] || []).push(e.id)
+      (eids[e.student_id] = eids[e.student_id] || []).push({ id: e.id, class_id: e.class_id, status: e.status })
       if (e.status !== 'enrolled' || !e.classes) continue
       if (!em[e.student_id]) em[e.student_id] = []
       em[e.student_id].push(e.classes.name)
@@ -1267,55 +1318,78 @@ function Students({ needsClassOnly = false } = {}) {
     return Object.values(groups).filter((g) => g.length > 1)
   })()
 
+  // Moves one duplicate record's classes onto the record being kept.
+  // A class the kept record is ALREADY in is not moved (that would list the
+  // child twice on the roster and count them twice against capacity); that
+  // copy is marked Dropped instead, so its attendance history is kept.
+  // The retired record is then marked Inactive and tagged as a merged
+  // duplicate, which keeps it off "Needs a Class". Returns an error message,
+  // or '' on success.
+  async function mergeOneStudent(loser, survivor, survivorClassIds) {
+    const loserEnr = enrollIdsByStudent[loser.id] || []
+    const move = loserEnr.filter((e) => !survivorClassIds.has(e.class_id))
+    const dup = loserEnr.filter((e) => survivorClassIds.has(e.class_id) && e.status !== 'dropped')
+    if (move.length) {
+      const { error } = await supabase.from('enrollments').update({ student_id: survivor.id }).in('id', move.map((e) => e.id))
+      if (error) { console.error('Students merge: moving enrollments failed for', loser.id, error); return error.message }
+      for (const e of move) if (e.status !== 'dropped') survivorClassIds.add(e.class_id)
+    }
+    if (dup.length) {
+      const { error } = await supabase.from('enrollments').update({ status: 'dropped' }).in('id', dup.map((e) => e.id))
+      if (error) { console.error('Students merge: dropping same-class enrollments failed for', loser.id, error); return error.message }
+    }
+    const note = `${MERGED_TAG} Merged into ${survivor.first_name} ${survivor.last_name} on ${new Date().toLocaleDateString()}.`
+    const { error: statusErr } = await supabase.from('students').update({ season_status: 'inactive', notes: loser.notes ? `${note}\n${loser.notes}` : note }).eq('id', loser.id)
+    if (statusErr) { console.error('Students merge: marking inactive failed for', loser.id, statusErr); return statusErr.message }
+    return ''
+  }
+  const activeClassIds = (studentId) => new Set((enrollIdsByStudent[studentId] || []).filter((e) => e.status !== 'dropped').map((e) => e.class_id))
+
   async function runStudentMerge(group, survivorId) {
     setMergeBusy(true); setMergeErr('')
-    const others = group.filter((s) => s.id !== survivorId)
+    const survivor = group.find((s) => s.id === survivorId)
+    const keep = activeClassIds(survivorId)
     const failed = []
-    for (const loser of others) {
-      const loserEnrIds = enrollIdsByStudent[loser.id] || []
-      // Only move enrollments if this student actually has any — an
-      // empty duplicate just needs to be marked inactive, nothing to move.
-      if (loserEnrIds.length) {
-        const { error: moveErr } = await supabase.from('enrollments').update({ student_id: survivorId }).in('id', loserEnrIds)
-        if (moveErr) {
-          console.error('Students merge: moving enrollments failed for', loser.id, moveErr)
-          failed.push(`${loser.first_name} ${loser.last_name}`)
-          continue // don't mark inactive if the move failed — same safety gate used for Families
-        }
-      }
-      const { error: statusErr } = await supabase.from('students').update({ season_status: 'inactive' }).eq('id', loser.id)
-      if (statusErr) {
-        console.error('Students merge: marking inactive failed for', loser.id, statusErr)
-        failed.push(`${loser.first_name} ${loser.last_name}`)
-      }
+    for (const loser of group.filter((s) => s.id !== survivorId)) {
+      if (await mergeOneStudent(loser, survivor, keep)) failed.push(`${loser.first_name} ${loser.last_name}`)
     }
     setMergeBusy(false)
     if (failed.length) {
-      setMergeErr(`Enrollments were moved, but couldn't fully complete for: ${failed.join(', ')}. Nothing was lost — just re-check these records and try again.`)
+      setMergeErr(`Couldn't fully complete for: ${failed.join(', ')}. Nothing was lost. Re-check these records and try again.`)
       load()
       return
     }
     setMerging(null); load()
   }
 
+  // "Keep newest in every group" only merges records that are clearly the
+  // same child (same family, same parent email or same birthday). Two
+  // different children who happen to share a name are left alone for
+  // Corrie to look at by hand.
+  function bulkPlan() {
+    return dupeGroups.map((group) => {
+      const sorted = group.slice().sort((a, b) => new Date(b.registered_at || b.created_at || 0) - new Date(a.registered_at || a.created_at || 0))
+      const survivor = sorted[0]
+      const losers = sorted.slice(1)
+      return { survivor, merge: losers.filter((l) => sameChild(l, survivor)), skip: losers.filter((l) => !sameChild(l, survivor)) }
+    })
+  }
   async function runBulkStudentMerge() {
     setBulkMergeBusy(true)
     const failed = []
-    for (const group of dupeGroups) {
-      const survivor = group.slice().sort((a, b) => new Date(b.registered_at || b.created_at || 0) - new Date(a.registered_at || a.created_at || 0))[0]
-      const others = group.filter((s) => s.id !== survivor.id)
-      for (const loser of others) {
-        const loserEnrIds = enrollIdsByStudent[loser.id] || []
-        if (loserEnrIds.length) {
-          const { error: moveErr } = await supabase.from('enrollments').update({ student_id: survivor.id }).in('id', loserEnrIds)
-          if (moveErr) { console.error('Students bulk merge: moving enrollments failed for', loser.id, moveErr); failed.push(`${loser.first_name} ${loser.last_name}`); continue }
-        }
-        const { error: statusErr } = await supabase.from('students').update({ season_status: 'inactive' }).eq('id', loser.id)
-        if (statusErr) { console.error('Students bulk merge: marking inactive failed for', loser.id, statusErr); failed.push(`${loser.first_name} ${loser.last_name}`) }
+    const skipped = []
+    for (const plan of bulkPlan()) {
+      const keep = activeClassIds(plan.survivor.id)
+      for (const loser of plan.merge) {
+        if (await mergeOneStudent(loser, plan.survivor, keep)) failed.push(`${loser.first_name} ${loser.last_name}`)
       }
+      for (const l of plan.skip) skipped.push(`${l.first_name} ${l.last_name}`)
     }
     setBulkMergeBusy(false); setBulkPreview(false)
-    if (failed.length) alert(`Most merges completed, but these need a second look: ${failed.join(', ')}`)
+    const msgs = []
+    if (failed.length) msgs.push(`These need a second look: ${failed.join(', ')}.`)
+    if (skipped.length) msgs.push(`Not merged because they may be different children (different family, email and birthday): ${[...new Set(skipped)].join(', ')}. Use Review to merge them by hand if they are the same child.`)
+    if (msgs.length) alert(msgs.join('\n\n'))
     load()
   }
 
@@ -1535,6 +1609,7 @@ function Students({ needsClassOnly = false } = {}) {
     await refreshEnrollModal(enrolling); load()
   }
   async function unenrollRemove(enr) {
+    if (!(await confirmRemoveEnrollment(enr.id))) return
     const { error } = await supabase.from('enrollments').delete().eq('id', enr.id)
     if (error) { console.error('Students: unenrollRemove failed —', error); alert(`Could not remove: ${error.message}`); return }
     await refreshEnrollModal(enrolling); load()
@@ -1564,7 +1639,7 @@ function Students({ needsClassOnly = false } = {}) {
       // arguably still useful (they also need attention), but the primary
       // case this solves is Corrie's: a real registration with nowhere to
       // land except the raw Registrations log.
-      .filter((s) => !needsClassOnly || !(enrollMap[s.id] && enrollMap[s.id].length)),
+      .filter((s) => !needsClassOnly || (!(enrollMap[s.id] && enrollMap[s.id].length) && !isMergedDuplicate(s))),
     sort,
     {
       name: (s) => `${s.last_name} ${s.first_name}`.toLowerCase(),
@@ -1587,8 +1662,13 @@ function Students({ needsClassOnly = false } = {}) {
   // number at all.
   const activeCount = rows.filter((s) => (s.season_status || 'active') === 'active').length
   const needsClassCount = rows.filter((s) =>
-    (s.season_status || 'active') === 'inactive' && !(enrollMap[s.id] && enrollMap[s.id].length)
+    (s.season_status || 'active') === 'inactive' && !(enrollMap[s.id] && enrollMap[s.id].length) && !isMergedDuplicate(s)
   ).length
+  // On "Needs a Class": a record with the same name as an ACTIVE student is
+  // most likely a duplicate left behind by an older merge, not a child who
+  // still needs placing. Flagged so Corrie can check and delete it.
+  const activeNames = new Set(rows.filter((s) => (s.season_status || 'active') === 'active').map((s) => `${(s.first_name || '').trim().toLowerCase()} ${(s.last_name || '').trim().toLowerCase()}`))
+  const looksLikeOldDuplicate = (s) => needsClassOnly && activeNames.has(`${(s.first_name || '').trim().toLowerCase()} ${(s.last_name || '').trim().toLowerCase()}`)
 
   return (
     <>
@@ -1706,8 +1786,8 @@ function Students({ needsClassOnly = false } = {}) {
           {mergeErr && <div style={{ background: '#fdecec', border: '1px solid #f3c9c9', color: '#b23838', padding: '10px 12px', borderRadius: 8, fontSize: 13.5, marginBottom: 14 }}>{mergeErr}</div>}
           <p style={{ fontSize: 14.5 }}>
             Every class enrollment currently on the other record{merging.group.length > 2 ? 's' : ''} will be moved onto{' '}
-            <strong>{merging.survivorLabel}</strong>. The other record{merging.group.length > 2 ? 's' : ''} will be marked Inactive
-            (hidden from the default Students view, not deleted) — you can undo this from the Inactive filter if it turns out to be wrong.
+            <strong>{merging.survivorLabel}</strong> (a class they are both in is kept once, and the extra copy is marked Dropped so its attendance history stays). The other record{merging.group.length > 2 ? 's' : ''} will be marked Inactive and noted as a merged duplicate,
+            so {merging.group.length > 2 ? 'they do' : 'it does'} not show on Needs a Class. Nothing is deleted.
           </p>
         </Modal>
       )}
@@ -1720,25 +1800,22 @@ function Students({ needsClassOnly = false } = {}) {
           saveLabel={bulkMergeBusy ? 'Merging…' : `Merge all ${dupeGroups.length}`}
         >
           <p style={{ fontSize: 14.5, marginBottom: 12 }}>
-            In every group below, the record with the most recent "Registered" date is kept — every enrollment from the others
-            moves onto it, and the older record(s) get marked Inactive. Review before confirming:
+            In every group below, the record with the most recent "Registered" date is kept, and the classes from the others
+            move onto it. Only records that are clearly the same child (same family, parent email or birthday) are merged.
+            Review before confirming:
           </p>
           <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 8 }}>
-            {dupeGroups.map((group, gi) => {
-              const sorted = group.slice().sort((a, b) => new Date(b.registered_at || 0) - new Date(a.registered_at || 0))
-              const survivor = sorted[0]
-              const losers = sorted.slice(1)
-              return (
-                <div key={gi} style={{ padding: '10px 12px', borderBottom: gi < dupeGroups.length - 1 ? '1px solid var(--line)' : 'none', fontSize: 13 }}>
-                  <span style={{ color: '#2f7d5b', fontWeight: 600 }}>KEEP</span> {survivor.first_name} {survivor.last_name}
-                  {' '}({survivor.registered_at ? new Date(survivor.registered_at).toLocaleDateString() : 'unknown'})
-                  <br />
-                  <span style={{ color: 'var(--ink-soft)' }}>
-                    marks {losers.length} older record{losers.length > 1 ? 's' : ''} Inactive, after moving their enrollments over
-                  </span>
-                </div>
-              )
-            })}
+            {bulkPlan().map(({ survivor, merge, skip }, gi, all) => (
+              <div key={gi} style={{ padding: '10px 12px', borderBottom: gi < all.length - 1 ? '1px solid var(--line)' : 'none', fontSize: 13 }}>
+                <span style={{ color: '#2f7d5b', fontWeight: 600 }}>KEEP</span> {survivor.first_name} {survivor.last_name}
+                {' '}({survivor.registered_at ? new Date(survivor.registered_at).toLocaleDateString() : 'unknown'})
+                <br />
+                <span style={{ color: 'var(--ink-soft)' }}>
+                  {merge.length ? `merges ${merge.length} older record${merge.length > 1 ? 's' : ''} into it` : 'nothing merged'}
+                  {skip.length ? ` · leaves ${skip.length} alone (may be a different child)` : ''}
+                </span>
+              </div>
+            ))}
           </div>
         </Modal>
       )}
@@ -1757,6 +1834,7 @@ function Students({ needsClassOnly = false } = {}) {
                       ? <img src={photoUrls[s.photo_path]} alt="" style={{ width: 40, height: 40, borderRadius: '50%', objectFit: 'cover' }} />
                       : <div style={{ width: 40, height: 40, borderRadius: '50%', background: 'var(--pine-soft)', display: 'grid', placeItems: 'center', color: 'var(--pine)', fontWeight: 600, fontSize: 14 }}>{(s.first_name || '?')[0]}{(s.last_name || '')[0] || ''}</div>}
                     <strong>{s.first_name} {s.last_name}</strong>
+                    {looksLikeOldDuplicate(s) && <span className="pill waitlist" title="An active student has the same name. This is probably a leftover duplicate.">Same name as an active student</span>}
                   </div>
                 </td>
                 <td data-label="Grade">{s.grade || '—'}</td>
@@ -2003,12 +2081,17 @@ function Enrollments({ initialClassFilter, onConsumeInitialFilter }) {
     const [e, s, c] = await Promise.all([
       supabase.from('enrollments').select('*, students(*, families(*)), classes(name, day_of_week)').order('created_at', { ascending: false }),
       supabase.from('students').select('id, first_name, last_name').order('last_name'),
-      supabase.from('classes').select('id, name, capacity, day_of_week, start_time, end_time, instructor_name, level').eq('active', true).order('name'),
+      // Room and linked teacher too: printed rosters show them, and "Email
+      // a whole group by Teacher" needs the linked teacher's name.
+      supabase.from('classes').select('id, name, capacity, day_of_week, start_time, end_time, instructor_name, level, location, rooms(name), teachers(name)').eq('active', true).order('name'),
     ])
     setRows(e.data || []); setStudents(s.data || []); setClasses(c.data || [])
   }, [])
   useEffect(() => { load() }, [load])
   async function addEnrollment() {
+    if (!adding.student_id || !adding.class_id) { alert('Choose a student and a class.'); return }
+    const already = (rows || []).find((r) => r.student_id === adding.student_id && r.class_id === adding.class_id && r.status !== 'dropped')
+    if (already) { alert(`That student is already in this class (${already.status}). Use the buttons in the list to change their status instead.`); return }
     setSaving(true)
     // Deliberately no capacity check here — this is the manual admin-side
     // add, and staff should be able to enroll over capacity on purpose if
@@ -2032,6 +2115,7 @@ function Enrollments({ initialClassFilter, onConsumeInitialFilter }) {
     load()
   }
   async function remove(id) {
+    if (!(await confirmRemoveEnrollment(id))) return
     const { error } = await supabase.from('enrollments').delete().eq('id', id)
     if (error) { console.error('Enrollments: remove failed —', error); alert(`Could not remove: ${error.message}`); return }
     load()
@@ -2041,7 +2125,7 @@ function Enrollments({ initialClassFilter, onConsumeInitialFilter }) {
     const { data } = await supabase.from('enrollments').select('students(families(email, secondary_parent_email, tertiary_parent_email))').eq('class_id', filterClass).eq('status', 'enrolled')
     const emails = [...new Set((data || []).flatMap((r) => familyEmails(r.students?.families)))]
     if (!emails.length) { setCopied('No emails found'); setTimeout(() => setCopied(''), 2500); return }
-    await navigator.clipboard.writeText(emails.join('; '))
+    try { await navigator.clipboard.writeText(emails.join('; ')) } catch { setCopied('Could not copy, your browser blocked it'); setTimeout(() => setCopied(''), 3500); return }
     setCopied(`Copied ${emails.length} email${emails.length > 1 ? 's' : ''} ✓`)
     setTimeout(() => setCopied(''), 2500)
   }
@@ -2073,7 +2157,7 @@ function Enrollments({ initialClassFilter, onConsumeInitialFilter }) {
     const { data } = await supabase.from('enrollments').select('students(families(email, secondary_parent_email, tertiary_parent_email))').in('class_id', ids).eq('status', 'enrolled')
     const emails = [...new Set((data || []).flatMap((r) => familyEmails(r.students?.families)))]
     if (!emails.length) { setGroupCopied('No emails found'); setTimeout(() => setGroupCopied(''), 2500); return }
-    await navigator.clipboard.writeText(emails.join('; '))
+    try { await navigator.clipboard.writeText(emails.join('; ')) } catch { setGroupCopied('Could not copy, your browser blocked it'); setTimeout(() => setGroupCopied(''), 3500); return }
     setGroupCopied(`Copied ${emails.length} email${emails.length > 1 ? 's' : ''} ✓`)
     setTimeout(() => setGroupCopied(''), 2500)
   }
@@ -2314,6 +2398,15 @@ function Enrollments({ initialClassFilter, onConsumeInitialFilter }) {
 // real enrollment (enrolled OR waitlisted — both mean "part of this
 // season") is created for them. Called from every place an enrollment
 // gets inserted, so nothing slips through.
+// Asks before permanently deleting an enrollment. Deleting it also deletes
+// every attendance mark taken for it, so the count is shown first. Drop is
+// offered as the safer choice.
+async function confirmRemoveEnrollment(enrollmentId) {
+  const { count } = await supabase.from('attendance').select('id', { count: 'exact', head: true }).eq('enrollment_id', enrollmentId)
+  const n = count || 0
+  return confirm(`Permanently remove this enrollment?${n ? `\n\nThis also deletes ${n} attendance mark${n === 1 ? '' : 's'} taken for it.` : ''}\n\nTo keep the history, press Cancel and use Drop instead.`)
+}
+
 async function markStudentActive(studentId) {
   const { error } = await supabase.from('students').update({ season_status: 'active' }).eq('id', studentId)
   if (error) console.error('markStudentActive failed for', studentId, error)
@@ -2697,7 +2790,7 @@ function EmailGroupButton({ emails, label }) {
   const [note, setNote] = useState('')
   async function copyEmails() {
     if (!emails.length) { setNote('No emails found'); setTimeout(() => setNote(''), 2500); return }
-    await navigator.clipboard.writeText(emails.join('; '))
+    try { await navigator.clipboard.writeText(emails.join('; ')) } catch { setNote('Could not copy, your browser blocked it'); setTimeout(() => setNote(''), 3500); return }
     setNote(`Copied ${emails.length} email${emails.length !== 1 ? 's' : ''} ✓`); setTimeout(() => setNote(''), 2500)
   }
   function openInEmailApp() {
@@ -2914,7 +3007,7 @@ function Attendance({ myTeacherId }) {
     // what makes the fix real. Checking once per student (the old way)
     // is exactly what combined a student's classes together in the first
     // place; checking once per enrollment keeps each class separate.
-    const { data: enrs, error } = await supabase.from('enrollments').select('id, students(first_name, last_name, families(email, parent_first_name)), classes(name)').eq('status', 'enrolled')
+    const { data: enrs, error } = await supabase.from('enrollments').select('id, students(id)').eq('status', 'enrolled')
     if (error) {
       console.error('Attendance: recheckAllAlerts could not load enrollments —', error)
       setRechecking(false)
@@ -2924,13 +3017,7 @@ function Attendance({ myTeacherId }) {
     let totalSent = 0, totalFailed = 0
     for (const e of enrs || []) {
       if (!e.students) continue
-      const result = await checkAlertsForEnrollment({
-        enrollment_id: e.id,
-        name: `${e.students.first_name} ${e.students.last_name}`,
-        className: e.classes?.name || '',
-        parentEmail: e.students.families?.email || '',
-        parentFirstName: e.students.families?.parent_first_name || '',
-      })
+      const result = await checkAlertsForEnrollment({ enrollment_id: e.id })
       totalSent += result?.sent || 0
       totalFailed += result?.failed || 0
     }
@@ -3005,74 +3092,30 @@ function Attendance({ myTeacherId }) {
   // in any single class. Now scoped to exactly one enrollment (one
   // student, one specific class) per call — the caller is responsible
   // for calling this once per class, not once per student.
+  // The check and the email now happen on the server
+  // (netlify/functions/send-attendance-alert.mjs), which reads the period,
+  // the counts and the family's address itself. Before, this ran in the
+  // browser through send-broadcast, which refuses teacher logins, and
+  // teachers cannot read family contacts, so a teacher's save never sent
+  // the parent an alert. One call per enrollment keeps each class separate.
   async function checkAlertsForEnrollment(r) {
     if (!period.start || !period.end || !r.enrollment_id) return { sent: 0, failed: 0 }
-    const { data: attRows } = await supabase.from('attendance').select('status')
-      .eq('enrollment_id', r.enrollment_id).gte('class_date', period.start).lte('class_date', period.end)
-    const tardyCount = (attRows || []).filter((a) => a.status === 'tardy').length
-    const absentCount = (attRows || []).filter((a) => a.status === 'absent').length
-    const checks = [
-      ['tardy_2', tardyCount >= 2, 'tardy', 2],
-      ['tardy_3', tardyCount >= 3, 'tardy', 3],
-      ['absent_2', absentCount >= 2, 'absent', 2],
-      ['absent_3', absentCount >= 3, 'absent', 3],
-    ]
-    let sent = 0, failed = 0
-    const problems = []
-    for (const [alertType, hitThreshold, word, n] of checks) {
-      if (!hitThreshold) continue
-      const { error: lockErr } = await supabase.from('attendance_alerts_sent').insert({ enrollment_id: r.enrollment_id, alert_type: alertType, period_start: period.start })
-      if (lockErr) {
-        // Anything other than "already sent" is a real failure and now
-        // counts as one. This is the exact spot where a missing or
-        // wrong-shaped tracking table used to swallow every alert without
-        // a trace visible to anyone but the browser console.
-        if (lockErr.code !== '23505') { failed++; problems.push(`tracking table error: ${lockErr.message}`) }
-        // A duplicate-key error is the EXPECTED case — it means this exact
-        // alert already went out, and skipping is correct. But any other
-        // error (network blip, permissions) landed in this same branch and
-        // was silently swallowed, quietly dropping an alert that never
-        // actually sent. Postgres reports a unique violation as code 23505.
-        if (lockErr.code !== '23505') {
-          console.error(`Attendance alert: could not record "${alertType}" for enrollment ${r.enrollment_id}, skipping send to avoid a possible duplicate —`, lockErr)
-        }
-        continue
-      }
-      const ord = n === 2 ? '2nd' : '3rd'
-      const subject = `Attendance alert: ${r.name} — ${ord} ${word} in ${r.className || 'class'}`
-      // Greets the PARENT by name — this used to greet the student instead,
-      // since it was pulling the first word of r.name (the student's name)
-      // for a message addressed to the parent. Falls back to a neutral
-      // greeting if the family record has no parent first name on file.
-      const message = [
-        `Hi ${r.parentFirstName || 'there'},`, '',
-        `This is a note that ${r.name} has reached their ${ord} ${word} in ${r.className || 'class'} for the current period (${period.start} to ${period.end}).`,
-        n === 3 ? 'Please reach out if there is anything we can help with.' : '',
-        '', 'Grace and Peace,', 'Corrie / Shine Dance Studio',
-      ].filter(Boolean).join('\n')
-      const recipients = [r.parentEmail, 'shineGHFC@gmail.com'].filter(Boolean)
-      if (recipients.length) {
-        const result = await sendFromShine({ subject, message, emails: recipients })
-        if (!result.ok) {
-          // THE FIX: this used to just `await sendFromShine(...)` and never
-          // look at the result. The lock row above gets inserted BEFORE the
-          // send is even attempted — so if the send itself fails (expired
-          // login session, a Gmail issue, anything), the alert is already
-          // permanently marked as sent in the database, even though nothing
-          // actually went out. Not even "Check all students against this
-          // period" would retry it, since the lock already exists. Rolling
-          // the lock back on a real send failure means it can be retried
-          // instead of silently disappearing forever.
-          console.error(`Attendance alert: send actually failed for "${alertType}" (enrollment ${r.enrollment_id}) — ${result.error}. Removing the lock so this can be retried.`)
-          await supabase.from('attendance_alerts_sent').delete().eq('enrollment_id', r.enrollment_id).eq('alert_type', alertType).eq('period_start', period.start)
-          failed++
-          problems.push(result.error)
-        } else {
-          sent++
-        }
-      }
+    try {
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session?.access_token) return { sent: 0, failed: 1, problems: ['Not signed in'] }
+      const res = await fetch('/.netlify/functions/send-attendance-alert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ enrollment_id: r.enrollment_id }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok && !data.failed) return { sent: data.sent || 0, failed: 1, problems: [data.error || `HTTP ${res.status}`] }
+      if (data.failed) console.error(`Attendance alert: problem for enrollment ${r.enrollment_id} —`, data.problems)
+      return { sent: data.sent || 0, failed: data.failed || 0, problems: data.problems || [] }
+    } catch (e) {
+      console.error('Attendance alert: could not reach send-attendance-alert —', e)
+      return { sent: 0, failed: 1, problems: [String(e?.message || e)] }
     }
-    return { sent, failed, problems }
   }
 
   async function save() {
@@ -3542,6 +3585,14 @@ const PHOTO_SIZES = [
   { folder: 'gallery-large', maxW: 2000, maxH: 2000, quality: 0.82 },
 ]
 const PHOTO_CACHE = '31536000' // browsers may keep these copies for a year
+// The hero (the big photo at the top of the home page) is downloaded by
+// every visitor, so it is stored at a sensible size too: wide enough to be
+// sharp on a large screen, a fraction of a phone photo's file size. Team
+// photos are shown small, so they are kept small.
+const HERO_SIZE = { maxW: 2400, maxH: 2400, quality: 0.82 }
+const HERO_BIG_BYTES = 900 * 1024 // above this, Photos offers to shrink it
+const TEAM_SIZE = { maxW: 600, maxH: 600, quality: 0.85 }
+const fmtMB = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`)
 
 // Shrinks a photo inside the browser. Returns a JPEG Blob, or null when the
 // browser cannot read the file (the photo then simply stays full size).
@@ -3590,6 +3641,7 @@ async function makePhotoSizes(name, blob) {
 
 function Photos() {
   const [heroUrl, setHeroUrl] = useState(null)
+  const [heroBytes, setHeroBytes] = useState(0)
   const [gallery, setGallery] = useState(null)
   const [busy, setBusy] = useState('')
   const [progress, setProgress] = useState(null) // { done, total } while optimizing
@@ -3618,6 +3670,7 @@ function Photos() {
     const { data: root } = await store.list('', { limit: 100 })
     const hero = (root || []).find((f) => f.name === 'hero.jpg')
     setHeroUrl(hero ? store.getPublicUrl('hero.jpg').data.publicUrl + '?v=' + Date.parse(hero.updated_at || hero.created_at || Date.now()) : null)
+    setHeroBytes(Number(hero?.metadata?.size) || 0)
     const names = async (folder) => {
       const { data } = await store.list(folder, { limit: 500 })
       return (data || []).map((f) => f.name).filter((n) => n !== '.emptyFolderPlaceholder')
@@ -3650,12 +3703,31 @@ function Photos() {
   useEffect(() => { load() }, [load])
 
   const [photoErr, setPhotoErr] = useState('')
+  // Saves the hero at a sensible size. If the browser cannot shrink the
+  // file, the original is used, exactly as before. The address of the hero
+  // changes with every upload (?v=...), so a long cache is safe.
+  async function saveHero(blob) {
+    const small = await shrinkPhoto(blob, HERO_SIZE.maxW, HERO_SIZE.maxH, HERO_SIZE.quality)
+    const use = small && small.size < blob.size ? small : blob
+    return supabase.storage.from(BUCKET).upload('hero.jpg', use, { upsert: true, contentType: use === small ? 'image/jpeg' : (blob.type || 'image/jpeg'), cacheControl: PHOTO_CACHE })
+  }
   async function uploadHero(e) {
     const file = e.target.files?.[0]; if (!file) return
+    e.target.value = ''
     setBusy('hero'); setPhotoErr('')
-    const { error } = await supabase.storage.from(BUCKET).upload('hero.jpg', file, { upsert: true, contentType: file.type })
+    const { error } = await saveHero(file)
     setBusy('')
     if (error) { console.error('Photos: hero upload failed —', error); setPhotoErr(`Could not upload hero photo: ${error.message}`); return }
+    load()
+  }
+  // Shrinks the hero photo already on the site (same photo, smaller file).
+  async function optimizeHero() {
+    setBusy('hero'); setPhotoErr('')
+    const { data: blob, error: dlErr } = await supabase.storage.from(BUCKET).download('hero.jpg')
+    if (dlErr || !blob) { setBusy(''); console.error('Photos: could not open the hero photo —', dlErr); setPhotoErr('Could not open the hero photo to shrink it. Try again, or upload it again.'); return }
+    const { error } = await saveHero(blob)
+    setBusy('')
+    if (error) { console.error('Photos: hero optimize failed —', error); setPhotoErr(`Could not save the smaller hero photo: ${error.message}`); return }
     load()
   }
   async function uploadGallery(e) {
@@ -3730,6 +3802,7 @@ function Photos() {
     }
   }
   async function removeGallery(name) {
+    if (!confirm('Delete this photo from the website for good? The original is deleted too. To only take it off the website, untick "Show in gallery" instead.')) return
     const { error } = await supabase.storage.from(BUCKET).remove(['gallery/' + name, 'gallery-thumb/' + name, 'gallery-large/' + name])
     if (error) { console.error('Photos: removeGallery failed —', error); alert(`Could not remove photo: ${error.message}`); return }
     // Tidy up its saved choices too. Harmless if there were none.
@@ -3752,7 +3825,13 @@ function Photos() {
           {busy === 'hero' ? 'Uploading…' : (heroUrl ? 'Replace hero photo' : 'Upload hero photo')}
           <input type="file" accept="image/*" onChange={uploadHero} style={{ display: 'none' }} disabled={busy !== ''} />
         </label>
-        <p style={{ color: 'var(--ink-soft)', fontSize: 13, marginTop: 10 }}>Wide, landscape photos work best. The site darkens it slightly so the text stays readable.</p>
+        <p style={{ color: 'var(--ink-soft)', fontSize: 13, marginTop: 10 }}>Wide, landscape photos work best. The site darkens it slightly so the text stays readable. New hero photos are saved at a website-friendly size automatically.</p>
+        {heroUrl && heroBytes > HERO_BIG_BYTES && (
+          <div style={{ background: '#fff8e6', border: '1px solid #f0dca8', padding: '12px 14px', borderRadius: 8, marginTop: 10, fontSize: 13.5 }}>
+            <p style={{ marginBottom: 10 }}><strong>The hero photo is {fmtMB(heroBytes)}.</strong> Every visitor to the home page downloads it, which uses up the website's data allowance and makes the page slow on phones. Optimizing keeps the same photo and makes the file much smaller.</p>
+            <button className="btn" onClick={optimizeHero} disabled={busy !== ''}>{busy === 'hero' ? 'Optimizing…' : 'Optimize hero photo'}</button>
+          </div>
+        )}
       </div>
 
       {timing && (
@@ -3864,6 +3943,7 @@ function Announcements() {
     load()
   }
   async function remove(id) {
+    if (!confirm('Delete this announcement? To just take it off the website, use Turn off instead.')) return
     const { error } = await supabase.from('announcements').delete().eq('id', id)
     if (error) { console.error('Announcements: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     load()
@@ -3938,6 +4018,7 @@ function Policies() {
     load()
   }
   async function remove(id) {
+    if (!confirm('Delete this whole section of the Policies page? Its text cannot be brought back. To just take it off the website, use Hide instead.')) return
     const { error } = await supabase.from('policy_sections').delete().eq('id', id)
     if (error) { console.error('Policies: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     load()
@@ -4008,8 +4089,12 @@ function Team() {
   async function uploadPhoto(member, e) {
     const file = e.target.files?.[0]; if (!file) return
     setBusyPhoto(member.id)
+    e.target.value = ''
     const path = `team/${member.id}-${Date.now()}.jpg`
-    const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(path, file, { upsert: true, contentType: file.type })
+    // Shown small on the home page to every visitor, so saved small.
+    const small = await shrinkPhoto(file, TEAM_SIZE.maxW, TEAM_SIZE.maxH, TEAM_SIZE.quality)
+    const use = small && small.size < file.size ? small : file
+    const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(path, use, { upsert: true, contentType: use === small ? 'image/jpeg' : file.type, cacheControl: PHOTO_CACHE })
     if (uploadErr) { console.error('Team: photo upload failed —', uploadErr); setBusyPhoto(''); alert(`Could not upload photo: ${uploadErr.message}`); return }
     const { error: updateErr } = await supabase.from('team_members').update({ photo_path: path }).eq('id', member.id)
     setBusyPhoto('')
@@ -4022,6 +4107,7 @@ function Team() {
     load()
   }
   async function remove(id) {
+    if (!confirm('Delete this team member? To just take them off the website, use Hide instead.')) return
     const { error } = await supabase.from('team_members').delete().eq('id', id)
     if (error) { console.error('Team: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     load()
@@ -4106,6 +4192,7 @@ function Testimonials() {
     load()
   }
   async function remove(id) {
+    if (!confirm('Delete this quote? To just take it off the website, use Hide instead.')) return
     const { error } = await supabase.from('testimonials').delete().eq('id', id)
     if (error) { console.error('Testimonials: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     load()
@@ -4215,6 +4302,7 @@ function Rooms() {
     setEdit(null); load()
   }
   async function remove(id) {
+    if (!confirm('Delete this room? Classes using it will show no room.')) return
     const { error } = await supabase.from('rooms').delete().eq('id', id)
     if (error) { console.error('Rooms: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     load()
@@ -4697,12 +4785,13 @@ const RECITAL_EMAIL_DEFAULTS = {
 // one of these stores "blank", so the page keeps its automatic wording,
 // which can change by itself (for example "coming soon" to "open").
 const RECITAL_PAGE_DEFAULTS = {
-  page_title: ['Reserve your recital tickets'],
+  page_title: ['Reserve your recital tickets', 'Reserve your recital seats'],
   page_intro: [
     "Reservations are open to performing families. You will need the access code for your dancer's show. Each show has its own code.",
     'Reservations are currently open to performing families only. Everyone else can reserve once tickets are released.',
   ],
   ticket_note: [
+    'No ticket needed. Just give the name you reserved under at the door.',
     'Each ticket admits one guest. If your group is arriving at different times, give each person their own ticket (they are also in your confirmation email). Good for this performance only.',
     'Please bring this ticket to the show, printed or on your phone. It is good for this performance only.',
   ],
@@ -4745,6 +4834,7 @@ function RecitalEmailsScreen() {
 // Recital Emails > each show's own emails (migration 48). A show with its
 // own wording sends that confirmation to families who pick it, and that
 // reminder to its families. A show without uses the general wording above.
+const showEmailSnap = (x) => JSON.stringify([x._own, x.confirm_subject || '', x.confirm_body || '', x.reminder_subject || '', x.reminder_body || ''])
 function RecitalShowEmails() {
   const [shows, setShows] = useState(null)
   const [general, setGeneral] = useState(null)
@@ -4760,7 +4850,7 @@ function RecitalShowEmails() {
     const g = { ...RECITAL_EMAIL_DEFAULTS }
     for (const k of ['confirm_subject', 'confirm_body', 'reminder_subject', 'reminder_body']) if (st.data?.[k]) g[k] = st.data[k]
     setGeneral(g)
-    setShows((sh.data || []).map((x) => ({ ...x, _own: !!(x.confirm_subject || x.confirm_body || x.reminder_subject || x.reminder_body) })))
+    setShows((sh.data || []).map((x) => { const y = { ...x, _own: !!(x.confirm_subject || x.confirm_body || x.reminder_subject || x.reminder_body) }; return { ...y, _saved: showEmailSnap(y) } }))
   }, [])
   useEffect(() => { load() }, [load])
   const change = (id, patch) => setShows((list) => list.map((x) => (x.id === id ? { ...x, ...patch } : x)))
@@ -4774,13 +4864,15 @@ function RecitalShowEmails() {
   async function save(x) {
     setBusy(x.id); setNotes((n) => ({ ...n, [x.id]: '' }))
     const t = (v) => (x._own && String(v || '').trim() ? String(v).trim() : null)
-    const { error } = await supabase.from('recital_shows').update({
+    const { data: savedRows, error } = await supabase.from('recital_shows').update({
       confirm_subject: t(x.confirm_subject), confirm_body: t(x.confirm_body),
       reminder_subject: t(x.reminder_subject), reminder_body: t(x.reminder_body),
-    }).eq('id', x.id)
+    }).eq('id', x.id).select('id')
     setBusy('')
     if (error) { console.error('RecitalShowEmails: save failed —', error); setNotes((n) => ({ ...n, [x.id]: `Could not save: ${error.message}` })); return }
-    if (!x._own) change(x.id, { confirm_subject: null, confirm_body: null, reminder_subject: null, reminder_body: null })
+    if (!savedRows?.length) { setNotes((n) => ({ ...n, [x.id]: 'Could not save: the database did not accept the change. Make sure you are signed in with a director account.' })); return }
+    const clean = x._own ? x : { ...x, confirm_subject: null, confirm_body: null, reminder_subject: null, reminder_body: null }
+    change(x.id, { ...clean, _saved: showEmailSnap(clean) })
     setNotes((n) => ({ ...n, [x.id]: 'Saved ✓' }))
   }
   if (!shows) return <div className="loading">Loading…</div>
@@ -4804,12 +4896,13 @@ function RecitalShowEmails() {
               <Field label="Confirmation email: message" textarea rows={6} value={x.confirm_body || ''} onChange={(e) => change(x.id, { confirm_body: e.target.value })} />
               <Field label="Reminder email: subject" value={x.reminder_subject || ''} onChange={(e) => change(x.id, { reminder_subject: e.target.value })} />
               <Field label="Reminder email: message" textarea rows={6} value={x.reminder_body || ''} onChange={(e) => change(x.id, { reminder_body: e.target.value })} />
-              <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '0 0 10px' }}>The same {'{show_name}'}, {'{show_date}'}, {'{show_time}'}, {'{parent_name}'} and {'{ticket_count}'} work here. A box left empty uses the general wording for that part.</p>
+              <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '0 0 10px' }}>{'{show_name}'}, {'{show_date}'} and {'{show_time}'} work in both emails. The confirmation can also use {'{parent_name}'} and {'{ticket_count}'} (the reminder goes to many families at once, so it cannot). A box left empty uses the general wording for that part.</p>
             </div>
           )}
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
             <button className="btn small" onClick={() => save(x)} disabled={busy === x.id}>{busy === x.id ? 'Saving…' : 'Save this show'}</button>
-            {notes[x.id] && <span style={{ fontSize: 13.5, color: notes[x.id].startsWith('Could not') ? '#b23838' : 'var(--ok, #2f7d5b)' }}>{notes[x.id]}</span>}
+            {showEmailSnap(x) !== x._saved && busy !== x.id && !(notes[x.id] || '').startsWith('Could not') && <span style={{ fontSize: 13.5, fontWeight: 600, color: '#8a5a00' }}>Not saved yet. Press "Save this show".</span>}
+            {notes[x.id] && (notes[x.id].startsWith('Could not') || showEmailSnap(x) === x._saved) && <span style={{ fontSize: 13.5, color: notes[x.id].startsWith('Could not') ? '#b23838' : 'var(--ok, #2f7d5b)' }}>{notes[x.id]}</span>}
           </div>
         </div>
       ))}
@@ -4820,6 +4913,17 @@ function RecitalShowEmails() {
 // part: 'seats' (Tickets & Shows → Seats & Release), 'page' or 'emails'.
 // What counts as an unsaved change on these screens. The coming soon
 // photo saves by itself, so it is left out.
+// Each recital screen saves only its own settings, so a screen left open
+// can never overwrite what was saved on another one.
+const RECITAL_PART_KEYS = {
+  seats: ['max_per_family', 'family_cap_scope', 'capacity_mode', 'combined_capacity', 'reservation_deadline', 'issue_tickets'],
+  page: ['page_enabled', 'page_mode', 'coming_soon_message', 'coming_soon_show_dates', 'opens_at', 'page_notes', 'page_title', 'page_intro', 'ticket_note', 'closed_message', 'home_banner_enabled', 'home_banner_text'],
+  emails: ['emails_enabled', 'confirm_subject', 'confirm_body', 'waitlist_subject', 'waitlist_body', 'waitlist_note', 'reminder_subject', 'reminder_body', 'auto_reminder_enabled', 'auto_reminder_days'],
+}
+function pickRecitalPart(all, part) {
+  const keys = RECITAL_PART_KEYS[part] || Object.keys(all)
+  return Object.fromEntries(Object.entries(all).filter(([k]) => keys.includes(k)))
+}
 const settingsSnapshot = (x) => JSON.stringify({ ...x, coming_soon_photo_url: undefined, _activeShows: undefined })
 function RecitalSettingsTab({ part = 'seats' }) {
   const [settings, setSettings] = useState(null)
@@ -4862,6 +4966,8 @@ function RecitalSettingsTab({ part = 'seats' }) {
     // The page wording and main page banner need migration 46. Until it has
     // run, those fields are left out of the screen and out of saving.
     withDefaults._hasWording = !!data && Object.prototype.hasOwnProperty.call(data, 'home_banner_enabled')
+    // The tickets on/off switch needs migration 49.
+    withDefaults._hasIssueTickets = !!data && Object.prototype.hasOwnProperty.call(data, 'issue_tickets')
     if (!withDefaults.page_mode) withDefaults.page_mode = withDefaults.page_enabled ? 'open' : 'hidden'
     if (withDefaults.coming_soon_show_dates == null) withDefaults.coming_soon_show_dates = true
     for (const k of Object.keys(RECITAL_EMAIL_DEFAULTS)) if (!withDefaults[k]) withDefaults[k] = RECITAL_EMAIL_DEFAULTS[k]
@@ -4871,9 +4977,10 @@ function RecitalSettingsTab({ part = 'seats' }) {
       const { data: act } = await supabase.from('recital_shows').select('name, show_date, show_time, requires_code').eq('active', true).order('sort_order').order('show_date')
       withDefaults._activeShows = act || []
       const intro = (act || []).some((r) => r.requires_code) ? 0 : 1
-      if (!withDefaults.page_title) withDefaults.page_title = RECITAL_PAGE_DEFAULTS.page_title[0]
+      if (!withDefaults.page_title) withDefaults.page_title = RECITAL_PAGE_DEFAULTS.page_title[withDefaults.issue_tickets === false ? 1 : 0]
       if (!withDefaults.page_intro) withDefaults.page_intro = RECITAL_PAGE_DEFAULTS.page_intro[intro]
-      if (!withDefaults.ticket_note) withDefaults.ticket_note = RECITAL_PAGE_DEFAULTS.ticket_note[0]
+      // ticket_note defaults: [0] reservation only, [1] tickets.
+      if (!withDefaults.ticket_note) withDefaults.ticket_note = RECITAL_PAGE_DEFAULTS.ticket_note[withDefaults.issue_tickets === false ? 0 : 1]
       if (!withDefaults.closed_message) withDefaults.closed_message = RECITAL_PAGE_DEFAULTS.closed_message[0]
       if (!withDefaults.home_banner_text) withDefaults.home_banner_text = RECITAL_PAGE_DEFAULTS.home_banner_text[withDefaults.page_mode === 'open' ? 0 : 1]
     }
@@ -4895,7 +5002,8 @@ function RecitalSettingsTab({ part = 'seats' }) {
     const text = (v) => (String(v || '').trim() ? String(v).trim() : null)
     // Wording still matching the automatic text saves as blank.
     const pageText = (k) => { const v = text(settings[k]); return v && !RECITAL_PAGE_DEFAULTS[k].includes(v) ? v : null }
-    const { error } = await supabase.from('recital_settings').update({
+    const { data: savedRows, error } = await supabase.from('recital_settings').update(pickRecitalPart({
+      ...(settings._hasIssueTickets ? { issue_tickets: settings.issue_tickets !== false } : {}),
       // page_enabled is the older on/off switch. Kept in step with the
       // page status so a site still running older code behaves sensibly.
       page_enabled: settings.page_mode !== 'hidden',
@@ -4934,9 +5042,12 @@ function RecitalSettingsTab({ part = 'seats' }) {
         home_banner_enabled: !!settings.home_banner_enabled,
         home_banner_text: pageText('home_banner_text'),
       } : {}),
-    }).eq('id', 1)
+    }, part)).eq('id', 1).select('id')
     setSaving(false)
     if (error) { console.error('RecitalSettings: save failed —', error); setSavedNote(`Could not save: ${error.message}`); return }
+    // The database can quietly refuse a change (no error, nothing saved),
+    // for example to an account without permission. Say so plainly.
+    if (!savedRows?.length) { console.error('RecitalSettings: save changed no rows'); setSavedNote('Could not save: the database did not accept the change. Make sure you are signed in with a director account, then try again.'); return }
     setSavedSnap(settingsSnapshot(settings))
     setSavedNote('Saved ✓'); setTimeout(() => setSavedNote((n) => n === 'Saved ✓' ? '' : n), 2500)
   }
@@ -4971,6 +5082,26 @@ function RecitalSettingsTab({ part = 'seats' }) {
 
   return (
     <>
+      {part === 'seats' && <div className="card card-pad" style={{ marginBottom: 18 }}>
+        <h3 style={{ marginTop: 0 }}>Tickets or just a head count?</h3>
+        {settings._hasIssueTickets ? (
+          <>
+            <p style={{ fontSize: 13.5, color: 'var(--ink-soft)', margin: '0 0 10px' }}>Either way, families reserve online and you see exactly how many people are coming to each show under Reservations.</p>
+            <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', marginBottom: 8, cursor: 'pointer' }}>
+              <input type="radio" name="issue_tickets" checked={settings.issue_tickets === false} onChange={() => setSettings({ ...settings, issue_tickets: false })} style={{ marginTop: 4, width: 'auto', flex: '0 0 auto' }} />
+              <span><strong>Reservation only (no tickets)</strong><br /><span style={{ fontSize: 13, color: 'var(--ink-soft)' }}>Families say how many seats they need and get a confirmation. Nothing to print or collect: they give their name at the door, and the door list has a box for each guest.</span></span>
+            </label>
+            <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer' }}>
+              <input type="radio" name="issue_tickets" checked={settings.issue_tickets !== false} onChange={() => setSettings({ ...settings, issue_tickets: true })} style={{ marginTop: 4, width: 'auto', flex: '0 0 auto' }} />
+              <span><strong>Printable tickets</strong><br /><span style={{ fontSize: 13, color: 'var(--ink-soft)' }}>Each family also gets one ticket per guest ("Admit 1, Ticket 2 of 6") on screen and in their email, to show at the door.</span></span>
+            </label>
+            <p style={{ fontSize: 12.5, color: 'var(--ink-soft)', margin: '10px 0 0' }}>You can switch at any time. Press Save at the bottom.</p>
+          </>
+        ) : (
+          <p style={{ background: '#fff8e6', border: '1px solid #f0dca8', padding: '10px 12px', borderRadius: 8, fontSize: 13.5, margin: 0 }}>Choosing between tickets and a simple head count needs migration 49 in the database. Until then, families get tickets.</p>
+        )}
+      </div>}
+
       {part === 'seats' && <div className="card card-pad" style={{ marginBottom: 18 }}>
         <h3 style={{ marginTop: 0 }}>Status</h3>
         {settings.released ? (
@@ -5041,7 +5172,7 @@ function RecitalSettingsTab({ part = 'seats' }) {
           <>
             <Field label="Page heading while reservations are open" value={settings.page_title || ''} onChange={(e) => setSettings({ ...settings, page_title: e.target.value })} />
             <Field label="Who can reserve (the highlighted line above the form, before tickets are released to everyone)" textarea rows={3} value={settings.page_intro || ''} onChange={(e) => setSettings({ ...settings, page_intro: e.target.value })} />
-            <Field label="Under the tickets, after a family reserves" textarea rows={3} value={settings.ticket_note || ''} onChange={(e) => setSettings({ ...settings, ticket_note: e.target.value })} />
+            <Field label="Under the confirmation, after a family reserves" textarea rows={3} value={settings.ticket_note || ''} onChange={(e) => setSettings({ ...settings, ticket_note: e.target.value })} />
             <Field label="Shown when the page is hidden (for anyone who finds the address)" textarea rows={2} value={settings.closed_message || ''} onChange={(e) => setSettings({ ...settings, closed_message: e.target.value })} />
           </>
         ) : (
@@ -5098,7 +5229,7 @@ function RecitalSettingsTab({ part = 'seats' }) {
       {part === 'seats' && <div className="card card-pad" style={{ marginBottom: 18 }}>
         <h3 style={{ marginTop: 0 }}>Seats and limits</h3>
         <div className="field row2">
-          <Field label="Tickets per family" type="number" min="1" max="50" value={settings.max_per_family ?? 6} onChange={(e) => setSettings({ ...settings, max_per_family: e.target.value })} />
+          <Field label={settings.issue_tickets === false ? 'Seats per family' : 'Tickets per family'} type="number" min="1" max="50" value={settings.max_per_family ?? 6} onChange={(e) => setSettings({ ...settings, max_per_family: e.target.value })} />
           <div className="field">
             <label>That limit applies</label>
             <select value={settings.family_cap_scope || (settings.capacity_mode === 'combined' ? 'total' : 'per_show')} onChange={(e) => setSettings({ ...settings, family_cap_scope: e.target.value })}>
@@ -5173,10 +5304,16 @@ function RecitalShowsTab() {
     setSaving(true); setSaveErr('')
     // access_code is not a column on the show. It is saved separately below.
     const access_code = edit.access_code
-    const payload = { ...edit, capacity: edit.capacity === '' ? null : Number(edit.capacity) }
-    delete payload.access_code
-    // Maintained by the database from the codes table. Never written here.
-    delete payload.requires_code
+    // Only the fields on this form. Everything else on the show (its own
+    // emails, reminder status, the code flag the database keeps) is left
+    // exactly as it is, so a copy loaded earlier can never overwrite it.
+    const payload = {
+      name: String(edit.name).trim(),
+      show_date: edit.show_date,
+      show_time: String(edit.show_time || '').trim() || null,
+      capacity: edit.capacity === '' || edit.capacity == null ? null : Number(edit.capacity),
+      active: edit.active !== false,
+    }
     // A changed date means a new performance (next year's recital), so its
     // automatic reminder must be allowed to go out again.
     const before = edit.id ? rows.find((r) => r.id === edit.id) : null
@@ -5194,8 +5331,9 @@ function RecitalShowsTab() {
     setEdit(null); load()
   }
   async function toggleActive(s) {
-    const { error } = await supabase.from('recital_shows').update({ active: !s.active }).eq('id', s.id)
+    const { data: done, error } = await supabase.from('recital_shows').update({ active: !s.active }).eq('id', s.id).select('id')
     if (error) { alert(`Could not update: ${error.message}`); return }
+    if (!done?.length) { alert('Could not update: the database did not accept the change. Make sure you are signed in with a director account.'); return }
     load()
   }
   async function remove(id) {
@@ -5305,6 +5443,24 @@ function RecitalReservationsTab() {
       if (!confirm(`Heads up: confirming these ${row.ticket_count} ticket${row.ticket_count === 1 ? '' : 's'} puts you ${over} over capacity (${current} of ${capacity} currently confirmed). Continue anyway?`)) return
     }
     setBusyId(row.id)
+    // A family that was partly confirmed (say 4 confirmed, 2 waitlisted)
+    // already has a confirmed reservation for this show. The promoted
+    // tickets are added to it, so the family has one set of tickets
+    // numbered 1 to 6 and one line on the door list, not two.
+    const sameFamily = (x) => {
+      const ea = String(x.email || '').trim().toLowerCase(), eb = String(row.email || '').trim().toLowerCase()
+      return ea && eb ? ea === eb : String(x.parent_name || '').trim().toLowerCase() === String(row.parent_name || '').trim().toLowerCase()
+    }
+    const sibling = (rows || []).find((x) => x.id !== row.id && x.show_id === row.show_id && x.status === 'confirmed' && sameFamily(x))
+    if (sibling) {
+      const { data: upd, error: updErr } = await supabase.from('ticket_reservations').update({ ticket_count: Number(sibling.ticket_count) + Number(row.ticket_count) }).eq('id', sibling.id).select('id')
+      if (updErr || !upd?.length) { setBusyId(''); alert(`Could not update: ${updErr?.message || 'the database did not accept the change'}`); return }
+      const { error: delErr } = await supabase.from('ticket_reservations').delete().eq('id', row.id)
+      setBusyId('')
+      if (delErr) { alert(`The tickets were added to their confirmed reservation, but the waitlist line could not be removed: ${delErr.message}. Remove it by hand.`); load(); return }
+      load()
+      return
+    }
     const { error } = await supabase.from('ticket_reservations').update({ status: 'confirmed' }).eq('id', row.id)
     setBusyId('')
     if (error) { alert(`Could not update: ${error.message}`); return }
@@ -5352,12 +5508,14 @@ function RecitalReservationsTab() {
       th,td{border:1px solid #999;padding:7px 8px;text-align:left}
       th{background:#eee;font-size:11px}
       .box{width:34px;text-align:center}
+      .seat{display:inline-block;width:15px;height:15px;border:1.5px solid #444;margin:0 4px 2px 0;vertical-align:middle}
       @media print { body{margin:10mm} }
     </style></head><body>
       <h1>Door Check-In — ${esc(showName)}</h1>
       <p class="sub">${sorted.length} ${sorted.length === 1 ? 'family' : 'families'} · ${totalTickets} ticket${totalTickets === 1 ? '' : 's'} · Printed ${new Date().toLocaleDateString()}</p>
-      <table><tr><th class="box">✓</th><th>Family</th><th>Dancer</th><th>Tickets</th>${showFilter ? '' : '<th>Show</th>'}</tr>
-      ${sorted.map((r) => `<tr><td class="box"></td><td>${esc(r.parent_name || '')}</td><td>${esc(r.student_name || '')}</td><td>${Number(r.ticket_count) || 0}</td>${showFilter ? '' : `<td>${esc(r.recital_shows?.name || '')}</td>`}</tr>`).join('')}
+      <p class="sub">Each family has one ticket per guest, and guests may arrive separately. Tick one box for each guest who comes in.</p>
+      <table><tr><th>Family</th><th>Dancer</th><th>Tickets</th><th>Arrived (one box per guest)</th>${showFilter ? '' : '<th>Show</th>'}</tr>
+      ${sorted.map((r) => `<tr><td>${esc(r.parent_name || '')}</td><td>${esc(r.student_name || '')}</td><td>${Number(r.ticket_count) || 0}</td><td>${'<span class="seat"></span>'.repeat(Math.min(50, Number(r.ticket_count) || 0))}</td>${showFilter ? '' : `<td>${esc(r.recital_shows?.name || '')}</td>`}</tr>`).join('')}
       </table>
     </body></html>`)
     w.document.close(); w.focus(); w.print()
@@ -5474,8 +5632,61 @@ function RecitalReservationsTab() {
     .filter((r) => !q || `${r.parent_name} ${r.student_name}`.toLowerCase().includes(q.toLowerCase()))
   const totalConfirmedTickets = filtered.filter((r) => r.status === 'confirmed').reduce((sum, r) => sum + r.ticket_count, 0)
   const emails = [...new Set(filtered.filter((r) => r.status === 'confirmed').map((r) => r.email).filter(Boolean))]
+  // Tickets switched off (Seats & Release) means a plain head count: the
+  // ticket buttons are hidden and the wording says seats.
+  const issueTickets = emailSettings?.issue_tickets !== false
+  const unitWord = issueTickets ? 'ticket' : 'seat'
+
+  // The head count: how many people are coming to each show, from every
+  // reservation (not just the ones the search or filters are showing).
+  const headcount = shows
+    .filter((sh) => sh.active !== false || rows.some((r) => r.show_id === sh.id))
+    .map((sh) => {
+      const mine = rows.filter((r) => r.show_id === sh.id)
+      const conf = mine.filter((r) => r.status === 'confirmed')
+      const wait = mine.filter((r) => r.status === 'waitlist')
+      return {
+        show: sh,
+        people: conf.reduce((n, r) => n + (Number(r.ticket_count) || 0), 0),
+        families: new Set(conf.map((r) => String(r.email || r.parent_name || r.id).toLowerCase())).size,
+        waiting: wait.reduce((n, r) => n + (Number(r.ticket_count) || 0), 0),
+        waitingFamilies: wait.length,
+      }
+    })
+  const combinedMode = (emailSettings?.capacity_mode || 'per_show') !== 'per_show'
+  const combinedCap = Number(emailSettings?.combined_capacity) || 0
+  const totalPeople = headcount.reduce((n, h) => n + h.people, 0)
   return (
     <>
+      <div className="card card-pad" style={{ marginBottom: 16 }}>
+        <h3 style={{ marginTop: 0, marginBottom: 10 }}>How many are coming</h3>
+        {headcount.length === 0 ? (
+          <p style={{ fontSize: 13.5, color: 'var(--ink-soft)', margin: 0 }}>No shows yet. Add them under the Shows tab.</p>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+            {headcount.map((h) => {
+              const cap = !combinedMode ? Number(h.show.capacity) || 0 : 0
+              return (
+                <div key={h.show.id} style={{ border: '1px solid var(--line)', borderRadius: 10, padding: '12px 14px' }}>
+                  <div style={{ fontWeight: 600 }}>{h.show.name}</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--ink-soft)' }}>{h.show.show_date ? new Date(h.show.show_date + 'T00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) : ''}{h.show.show_time ? ` · ${h.show.show_time}` : ''}</div>
+                  <div style={{ fontSize: 30, fontWeight: 700, lineHeight: 1.15, marginTop: 6 }}>{h.people}<span style={{ fontSize: 14, fontWeight: 500, color: 'var(--ink-soft)' }}> {h.people === 1 ? 'person' : 'people'} coming</span></div>
+                  <div style={{ fontSize: 13 }}>from {h.families} {h.families === 1 ? 'family' : 'families'}</div>
+                  {cap > 0 && <div style={{ fontSize: 13, marginTop: 4, fontWeight: 600, color: h.people >= cap ? '#b23838' : 'var(--ok, #2f7d5b)' }}>{h.people >= cap ? `Full (${cap} seats)` : `${cap - h.people} of ${cap} seats left`}</div>}
+                  {!combinedMode && !cap && <div style={{ fontSize: 12.5, marginTop: 4, color: 'var(--ink-soft)' }}>No seat limit set</div>}
+                  {h.waiting > 0 && <div style={{ fontSize: 13, marginTop: 4, color: '#8a5a00' }}>{h.waiting} more on the waitlist ({h.waitingFamilies} {h.waitingFamilies === 1 ? 'family' : 'families'})</div>}
+                </div>
+              )
+            })}
+          </div>
+        )}
+        {(headcount.length > 1 || combinedMode) && (
+          <p style={{ fontSize: 13.5, margin: '12px 0 0' }}>
+            <strong>All shows: {totalPeople} {totalPeople === 1 ? 'person' : 'people'} coming.</strong>
+            {combinedMode && combinedCap > 0 && <span style={{ color: totalPeople >= combinedCap ? '#b23838' : 'var(--ok, #2f7d5b)', fontWeight: 600 }}> {totalPeople >= combinedCap ? `Full (${combinedCap} seats for all shows together).` : `${combinedCap - totalPeople} of ${combinedCap} seats left for all shows together.`}</span>}
+          </p>
+        )}
+      </div>
       <div className="toolbar">
         <input placeholder="Search parent or student…" value={q} onChange={(e) => setQ(e.target.value)} />
         <select value={showFilter} onChange={(e) => setShowFilter(e.target.value)}>
@@ -5489,7 +5700,7 @@ function RecitalReservationsTab() {
         </select>
         <EmailGroupButton emails={emails} label="confirmed families in this view" />
         <button className="btn ghost small" onClick={printDoorList}>Print door list</button>
-        <button className="btn ghost small" onClick={() => printTickets(rows.filter((r) => !showFilter || r.show_id === showFilter))}>Print tickets</button>
+        {issueTickets && <button className="btn ghost small" onClick={() => printTickets(rows.filter((r) => !showFilter || r.show_id === showFilter))}>Print tickets</button>}
         <button className="btn ghost small" onClick={openReminder}>Email a reminder</button>
         <button className="btn small" onClick={() => { setEditErr(''); setEditRes({ show_id: showFilter || (shows.length === 1 ? shows[0].id : ''), parent_name: '', student_name: '', email: '', phone: '', ticket_count: 1, status: 'confirmed' }) }}>Add reservation</button>
         <button className="btn ghost small" onClick={downloadReservations}>Download list</button>
@@ -5552,7 +5763,7 @@ function RecitalReservationsTab() {
           </Modal>
         )
       })()}
-      <p style={{ fontSize: 13, color: 'var(--ink-soft)', marginBottom: 10 }}>{filtered.length} reservation{filtered.length === 1 ? '' : 's'} shown · {totalConfirmedTickets} confirmed ticket{totalConfirmedTickets === 1 ? '' : 's'}</p>
+      <p style={{ fontSize: 13, color: 'var(--ink-soft)', marginBottom: 10 }}>{filtered.length} reservation{filtered.length === 1 ? '' : 's'} shown · {totalConfirmedTickets} confirmed {unitWord}{totalConfirmedTickets === 1 ? '' : 's'}</p>
       {filtered.length === 0 ? (
         <div className="card"><div className="empty"><h3>No reservations yet</h3></div></div>
       ) : (
@@ -5570,7 +5781,7 @@ function RecitalReservationsTab() {
                 <td data-label="Phase">{r.phase}</td>
                 <td><div className="row-actions">
                   <button className="btn ghost small" onClick={() => { setEditErr(''); setEditRes({ ...r }) }}>Edit</button>
-                  {r.status === 'confirmed' && <button className="btn ghost small" onClick={() => printTickets([r])}>Ticket</button>}
+                  {r.status === 'confirmed' && issueTickets && <button className="btn ghost small" onClick={() => printTickets([r])}>Ticket</button>}
                   {r.status === 'waitlist' && <button className="btn ghost small" disabled={busyId === r.id} onClick={() => promote(r)}>Promote to confirmed</button>}
                   <button className="btn danger small" onClick={() => remove(r.id)}>Remove</button>
                 </div></td>
@@ -5620,7 +5831,7 @@ function PrivacySettings() {
     ['show_medical_info', 'Show medical info on rosters', 'Include each student\'s medical/allergy notes on printed rosters. Off by default — most classes don\'t need this printed.'],
     ['hide_student_ages', 'Hide student ages', 'Hides age from printed rosters and class lists.'],
     ['hide_waitlist', 'Hide waitlisted students', 'Leaves the waitlist off printed class rosters. Waitlisted students still show on screen in Enrollments.'],
-    ['show_teacher_names', 'Show teacher names', 'Show the assigned instructor on the public schedule and printed rosters.'],
+    ['show_teacher_names', 'Show teacher names', 'Show the assigned teacher at the top of each printed roster.'],
   ]
   return (
     <>
@@ -5720,6 +5931,7 @@ function Volunteers() {
     loadRoster()
   }
   async function remove(id) {
+    if (!confirm('Delete this volunteer from the roster? To keep them on file, use Set inactive instead.')) return
     const { error } = await supabase.from('volunteers').delete().eq('id', id)
     if (error) { console.error('Volunteers: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     loadRoster()
@@ -5860,6 +6072,7 @@ function InterestList() {
   }, [])
   useEffect(() => { load() }, [load])
   async function remove(id) {
+    if (!confirm('Remove this person from the interest list?')) return
     const { error } = await supabase.from('contact_interest').delete().eq('id', id)
     if (error) { console.error('InterestList: remove failed —', error); alert(`Could not delete: ${error.message}`); return }
     load()
